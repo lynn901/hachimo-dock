@@ -21,6 +21,7 @@
 #include "esp_video_device.h"
 #include "esp_video_ioctl.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "human_face_detect.hpp"
@@ -483,8 +484,8 @@ esp_err_t app_vision_start(app_vision_handle_t *out)
         delete handle;
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(vision_task, "app_vision", TASK_STACK_BYTES, handle, 5,
-                    &handle->task) != pdPASS) {
+    if (xTaskCreateWithCaps(vision_task, "app_vision", TASK_STACK_BYTES, handle, 5,
+                            &handle->task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         vSemaphoreDelete(handle->lock);
         delete handle;
         return ESP_ERR_NO_MEM;

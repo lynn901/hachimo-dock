@@ -1410,6 +1410,22 @@ def cmd_serve(args: argparse.Namespace) -> None:
             if self.path == "/speakers":
                 self._send(200, {"ok": True, **speaker_rec.list_speakers()})
                 return
+            if self.path == "/wifi":
+                try:
+                    snap = send_rpc_locked(METHOD_POLL_STATE, {})
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "wifi_en": bool(snap.get("wifi_en")),
+                            "wifi_conn": bool(snap.get("wifi_conn")),
+                            "bt_en": bool(snap.get("bt_en")),
+                            "bt_conn": bool(snap.get("bt_conn")),
+                        },
+                    )
+                except Exception as exc:
+                    self._send(500, {"ok": False, "err": str(exc)})
+                return
             self._send(404, {"ok": False, "err": "not_found"})
 
         def do_POST(self) -> None:
@@ -1494,6 +1510,22 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     self._send(200, {"ok": True, "removed": removed, "name": name})
                 except Exception as exc:
                     self._send(400, {"ok": False, "err": str(exc)})
+                return
+
+            if self.path == "/wifi":
+                try:
+                    ssid = str(data.get("ssid") or "").strip()
+                    password = str(data.get("password") or "")
+                    if not ssid:
+                        self._send(400, {"ok": False, "err": "missing_ssid"})
+                        return
+                    reply = send_rpc_locked(
+                        METHOD_CONTROL,
+                        {"action": "wifi_config", "ssid": ssid, "password": password},
+                    )
+                    self._send(200, {"ok": True, "ssid": ssid, "reply": reply})
+                except Exception as exc:
+                    self._send(500, {"ok": False, "err": str(exc)})
                 return
 
             route_map = {

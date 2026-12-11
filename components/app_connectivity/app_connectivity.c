@@ -272,6 +272,11 @@ static esp_err_t ensure_wifi_init(struct app_connectivity *c)
     if (!c->wifi_netif) {
         c->wifi_netif = esp_netif_create_default_wifi_sta();
     }
+    const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t int_largest =
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "WiFi init check: internal free=%u largest=%u",
+             (unsigned)int_free, (unsigned)int_largest);
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_err_t err = esp_wifi_init(&cfg);
     if (err != ESP_OK) {
@@ -295,7 +300,9 @@ static void exec_wifi_connect(struct app_connectivity *c, const char *ssid, cons
     copy_str((char *)wcfg.sta.ssid, sizeof(wcfg.sta.ssid), ssid);
     if (pass && pass[0]) {
         copy_str((char *)wcfg.sta.password, sizeof(wcfg.sta.password), pass);
-        wcfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        wcfg.sta.threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+        wcfg.sta.pmf_cfg.capable = true;
+        wcfg.sta.pmf_cfg.required = false;
     } else {
         wcfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
     }
@@ -303,8 +310,15 @@ static void exec_wifi_connect(struct app_connectivity *c, const char *ssid, cons
     copy_str(c->st.wifi_status, sizeof(c->st.wifi_status), "正在连接...");
     xSemaphoreGive(c->lock);
     (void)esp_wifi_disconnect();
-    if (esp_wifi_set_config(WIFI_IF_STA, &wcfg) == ESP_OK) {
-        (void)esp_wifi_connect();
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wcfg);
+    if (err == ESP_OK) {
+        err = esp_wifi_connect();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "WiFi connect failed (%s)", esp_err_to_name(err));
+        xSemaphoreTake(c->lock, portMAX_DELAY);
+        copy_str(c->st.wifi_status, sizeof(c->st.wifi_status), "WiFi 连接发起失败");
+        xSemaphoreGive(c->lock);
     }
 }
 

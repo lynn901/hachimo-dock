@@ -8,8 +8,10 @@
 #include "bsp/subboard.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mosaico_module_mgr.h"
@@ -261,8 +263,8 @@ esp_err_t app_tof_start(app_tof_handle_t *out)
     atomic_init(&tof->sleep_mode, false);
     tof->latest.slot = -1;
 
-    if (xTaskCreate(tof_task, "app_tof", TOF_TASK_STACK_BYTES, tof, TOF_TASK_PRIORITY,
-                    &tof->task) != pdPASS) {
+    if (xTaskCreateWithCaps(tof_task, "app_tof", TOF_TASK_STACK_BYTES, tof, TOF_TASK_PRIORITY,
+                            &tof->task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         vSemaphoreDelete(tof->lock);
         free(tof);
         return ESP_ERR_NO_MEM;

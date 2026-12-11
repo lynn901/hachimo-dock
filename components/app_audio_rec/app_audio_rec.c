@@ -9,6 +9,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -409,7 +410,8 @@ esp_err_t app_audio_rec_start(bool initial_enabled, app_audio_rec_handle_t *out_
     (void)esp_codec_dev_set_in_gain(rec->mic, 30.0f);
     rec->ready = true;
 
-    if (xTaskCreate(audio_rec_task, "audio_rec", 4096, rec, 4, &rec->task) != pdPASS) {
+    if (xTaskCreateWithCaps(audio_rec_task, "audio_rec", 4096, rec, 4, &rec->task,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "create audio_rec task failed");
         app_audio_rec_stop(&rec);
         return ESP_ERR_NO_MEM;

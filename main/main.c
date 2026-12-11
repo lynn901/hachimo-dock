@@ -307,6 +307,12 @@ static void handle_rpc_cmd(const app_rpc_cmd_t *cmd, uint32_t t_ms)
                               cmd->u.quota.wb_valid, cmd->u.quota.wb_title,
                               cmd->u.quota.wb_val, cmd->u.quota.wb_sub);
         break;
+    case APP_RPC_CMD_WIFI_CONFIG:
+        application.wifi_enabled = true;
+        save_nvs_u8("wifi_en", 1u);
+        app_connectivity_wifi_connect_cred(application.conn,
+                                           cmd->u.wifi.ssid, cmd->u.wifi.password);
+        break;
     case APP_RPC_CMD_APPROVAL_REQ:
         enter_normal(t_ms);
         application.last_presence_ms = t_ms;

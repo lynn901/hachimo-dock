@@ -492,6 +492,13 @@ static esp_err_t handle_control(const esp_iris_rpc_request_t *req, uint8_t *resp
         (void)json_get_str(buf, "wb_title", cmd.u.quota.wb_title, sizeof(cmd.u.quota.wb_title));
         (void)json_get_str(buf, "wb_val", cmd.u.quota.wb_val, sizeof(cmd.u.quota.wb_val));
         (void)json_get_str(buf, "wb_sub", cmd.u.quota.wb_sub, sizeof(cmd.u.quota.wb_sub));
+    } else if (strcmp(action, "wifi_config") == 0) {
+        cmd.type = APP_RPC_CMD_WIFI_CONFIG;
+        (void)json_get_str(buf, "ssid", cmd.u.wifi.ssid, sizeof(cmd.u.wifi.ssid));
+        (void)json_get_str(buf, "password", cmd.u.wifi.password, sizeof(cmd.u.wifi.password));
+        if (!cmd.u.wifi.ssid[0]) {
+            return write_reply(resp, cap, out_size, "{\"ok\":false,\"err\":\"missing_ssid\"}");
+        }
     } else {
         cmd.type = APP_RPC_CMD_CONTROL;
         cmd.u.control.page = (page >= 0 && page < DOCK_PAGE_COUNT) ? (int8_t)page : -1;

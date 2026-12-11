@@ -28,6 +28,7 @@ typedef enum {
     APP_RPC_CMD_APPROVAL_REQ = 3,
     APP_RPC_CMD_CONTROL = 4,
     APP_RPC_CMD_SET_QUOTA = 5,
+    APP_RPC_CMD_WIFI_CONFIG = 6,
 } app_rpc_cmd_type_t;
 
 typedef struct {
@@ -68,6 +69,10 @@ typedef struct {
             char wb_val[DOCK_QUOTA_TEXT_MAX];
             char wb_sub[DOCK_QUOTA_TEXT_MAX];
         } quota;
+        struct {
+            char ssid[33];
+            char password[65];
+        } wifi;
     } u;
 } app_rpc_cmd_t;
 
