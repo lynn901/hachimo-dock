@@ -91,11 +91,9 @@ static struct {
     bool mic_enabled;
     uint32_t last_bright_apply_ms;
     uint32_t last_auto_bright_ms;
-    uint32_t last_auto_ramp_ms;
     uint32_t last_touch_ms;
     float smooth_light_lvl;
     bool smooth_light_init;
-    uint8_t auto_bright_target;
     uint32_t last_conn_sync_ms;
     dock_presence_phase_t presence_phase;
     uint32_t phase_started_ms;
@@ -459,7 +457,6 @@ static void handle_rpc_cmd(const app_rpc_cmd_t *cmd, uint32_t t_ms)
             app_dock_ui_set_auto_brightness(application.controller, true, lr, lvl);
         } else if (strcmp(cmd->u.control.action, "auto_bright_off") == 0) {
             application.auto_brightness = false;
-            application.auto_bright_target = 0;
             save_nvs_u8("auto_bright", 0u);
             uint8_t lvl = 0;
             const bool lr = app_hardware_get_ambient_light(application.hardware, &lvl, NULL);
@@ -808,7 +805,6 @@ static void handle_cc_actions(uint32_t t_ms)
             application.bright_pct = (uint8_t)act.arg;
             if (application.auto_brightness) {
                 application.auto_brightness = false;
-                application.auto_bright_target = 0;
                 save_nvs_u8("auto_bright", 0u);
             }
             if ((t_ms - application.last_bright_apply_ms) >= 120u) {
@@ -820,7 +816,6 @@ static void handle_cc_actions(uint32_t t_ms)
             application.bright_pct = (uint8_t)act.arg;
             if (application.auto_brightness) {
                 application.auto_brightness = false;
-                application.auto_bright_target = 0;
                 save_nvs_u8("auto_bright", 0u);
             }
             application.last_bright_apply_ms = t_ms;
@@ -908,7 +903,6 @@ static void handle_cc_actions(uint32_t t_ms)
             application.auto_brightness = (act.arg != 0);
             save_nvs_u8("auto_bright", application.auto_brightness ? 1u : 0u);
             application.last_auto_bright_ms = 0;
-            application.auto_bright_target = 0;
             break;
         case DOCK_CC_ACT_MIC_TOGGLE:
             application.mic_enabled = (act.arg != 0);
@@ -926,83 +920,56 @@ static void step_auto_brightness(uint32_t t_ms)
     if (!application.auto_brightness || app_display_is_sleeping()) {
         return;
     }
-    if (application.last_touch_ms != 0 && (t_ms - application.last_touch_ms) < 2000u) {
+    if (application.last_touch_ms != 0 && (t_ms - application.last_touch_ms) < 2500u) {
         return;
     }
-    if (application.last_auto_bright_ms == 0 ||
-        (t_ms - application.last_auto_bright_ms) >= 800u) {
-        uint8_t light_lvl = 0;
-        if (app_hardware_get_ambient_light(application.hardware, &light_lvl, NULL)) {
-            application.last_auto_bright_ms = t_ms;
-            if (!application.smooth_light_init) {
-                application.smooth_light_lvl = (float)light_lvl;
-                application.smooth_light_init = true;
-            } else {
-                application.smooth_light_lvl =
-                    application.smooth_light_lvl * 0.75f + (float)light_lvl * 0.25f;
-            }
-
-            float clamped = application.smooth_light_lvl;
-            if (clamped < 0.0f) {
-                clamped = 0.0f;
-            } else if (clamped > 75.0f) {
-                clamped = 75.0f;
-            }
-            int computed = (int)(15.0f + (clamped * 85.0f) / 75.0f);
-            if (computed < 15) {
-                computed = 15;
-            } else if (computed > 100) {
-                computed = 100;
-            }
-
-            const int cur = (int)application.bright_pct;
-            const int diff = computed - cur;
-            const int adiff = (diff < 0) ? -diff : diff;
-            if (application.auto_bright_target == 0 && adiff >= 10) {
-                application.auto_bright_target = (uint8_t)computed;
-            } else if (application.auto_bright_target != 0) {
-                const int tdiff = computed - (int)application.auto_bright_target;
-                const int atdiff = (tdiff < 0) ? -tdiff : tdiff;
-                if (atdiff >= 6) {
-                    application.auto_bright_target = (uint8_t)computed;
-                }
-            }
-        }
-    }
-
-    if (application.auto_bright_target == 0) {
+    if (application.last_auto_bright_ms != 0 &&
+        (t_ms - application.last_auto_bright_ms) < 1000u) {
         return;
     }
-    if (application.last_auto_ramp_ms != 0 &&
-        (t_ms - application.last_auto_ramp_ms) < 120u) {
+    uint8_t light_lvl = 0;
+    if (!app_hardware_get_ambient_light(application.hardware, &light_lvl, NULL)) {
         return;
     }
-    application.last_auto_ramp_ms = t_ms;
+    application.last_auto_bright_ms = t_ms;
+
+    if (!application.smooth_light_init) {
+        application.smooth_light_lvl = (float)light_lvl;
+        application.smooth_light_init = true;
+    } else {
+        application.smooth_light_lvl =
+            application.smooth_light_lvl * 0.80f + (float)light_lvl * 0.20f;
+    }
+
+    if (application.last_bright_apply_ms != 0 &&
+        (t_ms - application.last_bright_apply_ms) < 3000u) {
+        return;
+    }
+
+    float clamped = application.smooth_light_lvl;
+    if (clamped < 0.0f) {
+        clamped = 0.0f;
+    } else if (clamped > 75.0f) {
+        clamped = 75.0f;
+    }
+    int computed = (int)(15.0f + (clamped * 85.0f) / 75.0f);
+    if (computed < 15) {
+        computed = 15;
+    } else if (computed > 100) {
+        computed = 100;
+    }
 
     const int cur = (int)application.bright_pct;
-    const int tgt = (int)application.auto_bright_target;
-    if (cur == tgt) {
-        application.auto_bright_target = 0;
+    const int diff = computed - cur;
+    const int adiff = (diff < 0) ? -diff : diff;
+    if (adiff < 15) {
         return;
     }
-    int next = cur;
-    if (cur < tgt) {
-        next = cur + 3;
-        if (next > tgt) {
-            next = tgt;
-        }
-    } else {
-        next = cur - 3;
-        if (next < tgt) {
-            next = tgt;
-        }
-    }
-    application.bright_pct = (uint8_t)next;
+
+    application.bright_pct = (uint8_t)computed;
+    application.last_bright_apply_ms = t_ms;
     (void)app_display_set_brightness(application.ui, application.bright_pct);
     app_dock_ui_set_brightness(application.controller, application.bright_pct);
-    if (next == tgt) {
-        application.auto_bright_target = 0;
-    }
 }
 
 static void sync_connectivity_to_ui(uint32_t t_ms, app_conn_status_t *out_conn)
