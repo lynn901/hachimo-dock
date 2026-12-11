@@ -141,9 +141,11 @@ DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
     "enabled": True,
     "min_pct": 15,
     "max_pct": 95,
-    "poll_interval_s": 1.0,
-    "ema_alpha": 0.6,
-    "deadband_pct": 3,
+    "poll_interval_s": 1.5,
+    "ema_alpha": 0.20,
+    "deadband_pct": 8,
+    "ramp_step_pct": 3,
+    "ramp_interval_s": 0.08,
     "follow_device_switch": True,
     "display_calibration": {
         "PM1402": {
@@ -319,18 +321,21 @@ class MacDisplayBrightnessController:
                     ddc_val = max(d_min, min(d_max, int(round((target - off) / scale))))
                 else:
                     ddc_val = target
-                try:
-                    proc = subprocess.run(
-                        [M1DDC_BIN, "display", str(d["ddc_id"]), "set", "luminance", str(ddc_val)],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                    )
-                    ok = (proc.returncode == 0)
-                    if not ok:
-                        err = proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
-                except Exception as exc:
-                    err = str(exc)
+                if d.get("ok") and d.get("applied_ddc") == ddc_val:
+                    ok = True
+                else:
+                    try:
+                        proc = subprocess.run(
+                            [M1DDC_BIN, "display", str(d["ddc_id"]), "set", "luminance", str(ddc_val)],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                        )
+                        ok = (proc.returncode == 0)
+                        if not ok:
+                            err = proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
+                    except Exception as exc:
+                        err = str(exc)
             elif mode == "gamma" and self._cg and d.get("cg_id") is not None:
                 scale = float(0.35 + 0.65 * (target / 100.0))
                 rc = self._cg.CGSetDisplayTransferByFormula(
@@ -357,6 +362,36 @@ class MacDisplayBrightnessController:
             if used_gamma:
                 self._gamma_used = True
         return results
+
+    def ramp_to_brightness(
+        self,
+        start_pct: int | None,
+        target_pct: int,
+        calibration: dict[str, Any] | None = None,
+        step_pct: int = 3,
+        interval_s: float = 0.08,
+        stop_ev: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        target = max(5, min(100, int(target_pct)))
+        if start_pct is None or step_pct <= 0:
+            return self.set_brightness(target, calibration)
+        cur = max(5, min(100, int(start_pct)))
+        step = max(1, int(step_pct))
+        last_res: list[dict[str, Any]] = []
+        while cur != target:
+            if stop_ev is not None and stop_ev.is_set():
+                break
+            if cur < target:
+                cur = min(target, cur + step)
+            else:
+                cur = max(target, cur - step)
+            last_res = self.set_brightness(cur, calibration)
+            if cur != target and interval_s > 0:
+                if stop_ev is not None:
+                    stop_ev.wait(interval_s)
+                else:
+                    time.sleep(interval_s)
+        return last_res
 
     def restore_gamma(self) -> None:
         with self._lock:
@@ -386,6 +421,8 @@ def load_pc_brightness_cfg() -> dict[str, Any]:
     cfg["poll_interval_s"] = max(0.8, min(30.0, float(cfg["poll_interval_s"])))
     cfg["ema_alpha"] = max(0.05, min(1.0, float(cfg["ema_alpha"])))
     cfg["deadband_pct"] = max(1, min(25, int(cfg["deadband_pct"])))
+    cfg["ramp_step_pct"] = max(1, min(20, int(cfg["ramp_step_pct"])))
+    cfg["ramp_interval_s"] = max(0.02, min(0.5, float(cfg["ramp_interval_s"])))
     cfg["follow_device_switch"] = bool(cfg["follow_device_switch"])
     if not isinstance(cfg.get("display_calibration"), dict):
         cfg["display_calibration"] = dict(DEFAULT_PC_BRIGHTNESS_CFG["display_calibration"])
@@ -1665,7 +1702,14 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             last_app = pc_brightness_state["last_applied_pct"]
                             deadband = int(cfg["deadband_pct"])
                         if last_app is None or abs(target - int(last_app)) >= deadband:
-                            brightness_ctrl.set_brightness(target, cfg.get("display_calibration"))
+                            brightness_ctrl.ramp_to_brightness(
+                                int(last_app) if last_app is not None else None,
+                                target,
+                                cfg.get("display_calibration"),
+                                int(cfg.get("ramp_step_pct", 3)),
+                                float(cfg.get("ramp_interval_s", 0.08)),
+                                stop_ev,
+                            )
                             with state_lock:
                                 pc_brightness_state["last_applied_pct"] = target
                                 pc_brightness_state["last_update_ts"] = time.time()
@@ -1881,6 +1925,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             )
                         if "deadband_pct" in data:
                             pc_brightness_cfg["deadband_pct"] = max(1, min(25, int(data["deadband_pct"])))
+                        if "ramp_step_pct" in data:
+                            pc_brightness_cfg["ramp_step_pct"] = max(1, min(20, int(data["ramp_step_pct"])))
+                        if "ramp_interval_s" in data:
+                            pc_brightness_cfg["ramp_interval_s"] = max(
+                                0.02, min(0.5, float(data["ramp_interval_s"]))
+                            )
                         if "ema_alpha" in data:
                             pc_brightness_cfg["ema_alpha"] = max(0.05, min(1.0, float(data["ema_alpha"])))
                         if "poll_interval_s" in data:
