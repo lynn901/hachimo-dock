@@ -1004,6 +1004,19 @@ void app_connectivity_wifi_connect_cred(app_connectivity_handle_t handle,
     post_cmd(handle, &cmd);
 }
 
+bool app_connectivity_has_saved_wifi(const char *ssid)
+{
+    if (!ssid || !ssid[0]) {
+        return false;
+    }
+    char saved_ssid[33] = {};
+    char saved_pass[65] = {};
+    const bool ok = load_saved_wifi_cred(saved_ssid, sizeof(saved_ssid),
+                                         saved_pass, sizeof(saved_pass));
+    memset(saved_pass, 0, sizeof(saved_pass));
+    return ok && strcmp(saved_ssid, ssid) == 0;
+}
+
 void app_connectivity_wifi_disconnect(app_connectivity_handle_t handle)
 {
     const conn_cmd_t cmd = {.type = CMD_WIFI_DISCONNECT};

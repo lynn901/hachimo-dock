@@ -849,9 +849,32 @@ static void handle_cc_actions(uint32_t t_ms)
             save_nvs_u8("wifi_en", 1u);
             app_connectivity_wifi_scan(application.conn);
             break;
-        case DOCK_CC_ACT_WIFI_CONNECT_ITEM:
-            app_connectivity_wifi_connect_item(application.conn, (uint8_t)act.arg);
+        case DOCK_CC_ACT_WIFI_CONNECT_ITEM: {
+            const uint8_t idx = (uint8_t)act.arg;
+            app_conn_status_t st = {};
+            app_connectivity_get_status(application.conn, &st);
+            if (idx < st.wifi_count) {
+                const app_conn_wifi_item_t *it = &st.wifi_items[idx];
+                if (!it->secured || app_connectivity_has_saved_wifi(it->ssid)) {
+                    app_connectivity_wifi_connect_item(application.conn, idx);
+                } else {
+                    app_dock_ui_open_wifi_pwd(application.controller, it->ssid);
+                }
+            }
             break;
+        }
+        case DOCK_CC_ACT_WIFI_CONNECT_CRED: {
+            char ssid[33] = {};
+            char pass[65] = {};
+            if (app_dock_ui_take_wifi_cred(application.controller, ssid, sizeof(ssid),
+                                           pass, sizeof(pass))) {
+                application.wifi_enabled = true;
+                save_nvs_u8("wifi_en", 1u);
+                app_connectivity_wifi_connect_cred(application.conn, ssid, pass);
+            }
+            memset(pass, 0, sizeof(pass));
+            break;
+        }
         case DOCK_CC_ACT_WIFI_DISCONNECT:
             app_connectivity_wifi_disconnect(application.conn);
             break;

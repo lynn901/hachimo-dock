@@ -76,6 +76,13 @@ enum {
     VIS_CC_ITEM_3 = 1u << 14,
     VIS_QUOTA_DUAL = 1u << 15,
     VIS_QUOTA_SINGLE = 1u << 16,
+    VIS_WIFI_PWD = 1u << 17,
+};
+
+static const char *const k_wifi_kb_maps[3] = {
+    "qwertyuiopasdfghjkl-zxcvbnm_.@",
+    "QWERTYUIOPASDFGHJKL-ZXCVBNM_.@",
+    "1234567890!@#$%^&*()-_=+[]/?.,",
 };
 
 typedef struct {
@@ -160,6 +167,9 @@ typedef struct {
     char cc_item_meta[DOCK_CC_MAX_ITEMS][48];
     char low_bat_pct[24];
     char low_bat_cd[28];
+    char wifi_pwd_ssid[33];
+    char wifi_pwd_val[28];
+    char wifi_pwd_mode_txt[16];
 } dock_render_t;
 
 struct app_dock_ui {
@@ -239,6 +249,16 @@ struct app_dock_ui {
     uint8_t cc_act_tail;
     bool cc_applied;
     bool cc_sub_applied;
+    bool wifi_pwd_open;
+    uint8_t wifi_pwd_mode;
+    char wifi_pwd_ssid[33];
+    char wifi_pwd_buf[65];
+    uint8_t wifi_pwd_len;
+    char pending_wifi_ssid[33];
+    char pending_wifi_pass[65];
+    bool pending_wifi_cred_ready;
+    bool wifi_pwd_applied;
+    uint8_t wifi_pwd_mode_applied;
 
     uint8_t pet_clip;
     uint8_t pet_frame_idx;
@@ -792,6 +812,9 @@ static void compute_render(struct app_dock_ui *s, uint32_t now_ms, dock_render_t
             out->vis_mask |= VIS_CC_SUB;
         }
     }
+    if (s->wifi_pwd_open) {
+        out->vis_mask |= VIS_WIFI_PWD;
+    }
 
     const dock_agent_slot_t *active = &s->slots[s->active_slot];
     const bool pet_happy = (now_ms < s->happy_until_ms);
@@ -1101,6 +1124,20 @@ static void compute_render(struct app_dock_ui *s, uint32_t now_ms, dock_render_t
         }
         out->low_bat_bar_val = clamp16((int32_t)s->low_bat_bar, 0, 100);
     }
+
+    if (s->wifi_pwd_open) {
+        copy_str(out->wifi_pwd_ssid, sizeof(out->wifi_pwd_ssid), s->wifi_pwd_ssid);
+        if (s->wifi_pwd_len == 0) {
+            copy_str(out->wifi_pwd_val, sizeof(out->wifi_pwd_val), "请输入密码");
+        } else {
+            const size_t show_max = 20u;
+            const size_t start = (s->wifi_pwd_len > show_max) ? (s->wifi_pwd_len - show_max) : 0u;
+            snprintf(out->wifi_pwd_val, sizeof(out->wifi_pwd_val), "%s_", &s->wifi_pwd_buf[start]);
+        }
+        static const char *const mode_names[3] = {"ABC / 123", "123 / 符号", "abc 小写"};
+        copy_str(out->wifi_pwd_mode_txt, sizeof(out->wifi_pwd_mode_txt),
+                 mode_names[s->wifi_pwd_mode % 3u]);
+    }
 }
 
 static void set_vis(struct app_dock_ui *s, gsp_component_key_t key, bool vis)
@@ -1148,6 +1185,9 @@ static void apply_render(struct app_dock_ui *s, const dock_render_t *n)
     }
     if (first || (diff & VIS_CC_SUB)) {
         set_vis(s, GSP_DOCK_OBJ_KEY_CC_SUB_OVERLAY, (n->vis_mask & VIS_CC_SUB) != 0);
+    }
+    if (first || (diff & VIS_WIFI_PWD)) {
+        set_vis(s, GSP_DOCK_OBJ_KEY_WIFI_PWD_OVERLAY, (n->vis_mask & VIS_WIFI_PWD) != 0);
     }
 
     if (n->vis_mask & VIS_PAGE_PET) {
@@ -1498,6 +1538,42 @@ static void apply_render(struct app_dock_ui *s, const dock_render_t *n)
         s->cc_sub_applied = true;
     }
 
+    if (n->vis_mask & VIS_WIFI_PWD) {
+        const bool wfirst = !s->wifi_pwd_applied || ((diff & VIS_WIFI_PWD) != 0);
+        if (wfirst || strcmp(p->wifi_pwd_ssid, n->wifi_pwd_ssid) != 0) {
+            note_err(s, gsp_dock_wifi_pwd_ssid_lbl_set_text(s->ui, n->wifi_pwd_ssid));
+        }
+        if (wfirst || strcmp(p->wifi_pwd_val, n->wifi_pwd_val) != 0) {
+            note_err(s, gsp_dock_wifi_pwd_val_lbl_set_text(s->ui, n->wifi_pwd_val));
+        }
+        if (wfirst || strcmp(p->wifi_pwd_mode_txt, n->wifi_pwd_mode_txt) != 0) {
+            note_err(s, gsp_dock_wifi_pwd_mode_lbl_set_text(s->ui, n->wifi_pwd_mode_txt));
+        }
+        const uint8_t mode = s->wifi_pwd_mode % 3u;
+        if (wfirst || s->wifi_pwd_mode_applied != mode) {
+            typedef esp_gsp_err_t (*kb_txt_fn_t)(esp_gsp_handle_t, const char *);
+            static const kb_txt_fn_t kb_fns[30] = {
+                gsp_dock_kb_k0_set_text,  gsp_dock_kb_k1_set_text,  gsp_dock_kb_k2_set_text,
+                gsp_dock_kb_k3_set_text,  gsp_dock_kb_k4_set_text,  gsp_dock_kb_k5_set_text,
+                gsp_dock_kb_k6_set_text,  gsp_dock_kb_k7_set_text,  gsp_dock_kb_k8_set_text,
+                gsp_dock_kb_k9_set_text,  gsp_dock_kb_k10_set_text, gsp_dock_kb_k11_set_text,
+                gsp_dock_kb_k12_set_text, gsp_dock_kb_k13_set_text, gsp_dock_kb_k14_set_text,
+                gsp_dock_kb_k15_set_text, gsp_dock_kb_k16_set_text, gsp_dock_kb_k17_set_text,
+                gsp_dock_kb_k18_set_text, gsp_dock_kb_k19_set_text, gsp_dock_kb_k20_set_text,
+                gsp_dock_kb_k21_set_text, gsp_dock_kb_k22_set_text, gsp_dock_kb_k23_set_text,
+                gsp_dock_kb_k24_set_text, gsp_dock_kb_k25_set_text, gsp_dock_kb_k26_set_text,
+                gsp_dock_kb_k27_set_text, gsp_dock_kb_k28_set_text, gsp_dock_kb_k29_set_text,
+            };
+            const char *map = k_wifi_kb_maps[mode];
+            for (int i = 0; i < 30; ++i) {
+                char key_str[2] = {map[i], '\0'};
+                note_err(s, kb_fns[i](s->ui, key_str));
+            }
+            s->wifi_pwd_mode_applied = mode;
+        }
+        s->wifi_pwd_applied = true;
+    }
+
     s->applied = *n;
     s->applied_valid = true;
 }
@@ -1591,6 +1667,32 @@ static void on_gsp_pointer(esp_gsp_handle_t ui, int32_t x, int32_t y, bool press
     const int32_t adx = (dx < 0) ? -dx : dx;
     const int32_t ady = (dy < 0) ? -dy : dy;
 
+    if (s->wifi_pwd_open) {
+        if (adx < 24 && ady < 24 &&
+            y >= 134 && y <= 362 && x >= 8 && x <= 472) {
+            const int32_t rel_y = y - 138;
+            const int32_t row = (rel_y < 0) ? 0 : (rel_y / 76);
+            const int32_t in_row = (rel_y < 0) ? 0 : (rel_y % 76);
+            int32_t col = (x - 12) / 46;
+            if (col < 0) {
+                col = 0;
+            } else if (col > 9) {
+                col = 9;
+            }
+            if (row >= 0 && row < 3 && in_row <= 70) {
+                const char ch = k_wifi_kb_maps[s->wifi_pwd_mode % 3u][row * 10 + col];
+                if (ch != '\0' && s->wifi_pwd_len < 63u) {
+                    s->wifi_pwd_buf[s->wifi_pwd_len++] = ch;
+                    s->wifi_pwd_buf[s->wifi_pwd_len] = '\0';
+                    trigger_haptic(s, 15);
+                }
+            }
+        }
+        s->ptr_scrolling = false;
+        s->ptr_swiped = false;
+        return;
+    }
+
     if (s->cc_open) {
         if (s->cc_sub == DOCK_CC_SUB_NONE) {
             if (s->ptr_start_y >= 420 && dy <= -48 && ady > adx) {
@@ -1664,6 +1766,39 @@ static void on_gsp_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void
     if (s->ptr_swiped ||
         (s->swipe_suppress_until_ms != 0 &&
          (int32_t)(s->swipe_suppress_until_ms - now_ms) > 0)) {
+        return;
+    }
+
+    if (s->wifi_pwd_open) {
+        if (gsp_dock_event_is_wifi_pwd_cancel(event)) {
+            s->wifi_pwd_open = false;
+            trigger_haptic(s, 20);
+        } else if (gsp_dock_event_is_wifi_pwd_bksp(event)) {
+            if (s->wifi_pwd_len > 0) {
+                s->wifi_pwd_buf[--s->wifi_pwd_len] = '\0';
+                trigger_haptic(s, 15);
+            }
+        } else if (gsp_dock_event_is_wifi_pwd_clear(event)) {
+            s->wifi_pwd_len = 0;
+            s->wifi_pwd_buf[0] = '\0';
+            trigger_haptic(s, 20);
+        } else if (gsp_dock_event_is_wifi_pwd_mode(event)) {
+            s->wifi_pwd_mode = (uint8_t)((s->wifi_pwd_mode + 1u) % 3u);
+            trigger_haptic(s, 20);
+        } else if (gsp_dock_event_is_wifi_pwd_space(event)) {
+            if (s->wifi_pwd_len < 63u) {
+                s->wifi_pwd_buf[s->wifi_pwd_len++] = ' ';
+                s->wifi_pwd_buf[s->wifi_pwd_len] = '\0';
+                trigger_haptic(s, 15);
+            }
+        } else if (gsp_dock_event_is_wifi_pwd_ok(event)) {
+            copy_str(s->pending_wifi_ssid, sizeof(s->pending_wifi_ssid), s->wifi_pwd_ssid);
+            copy_str(s->pending_wifi_pass, sizeof(s->pending_wifi_pass), s->wifi_pwd_buf);
+            s->pending_wifi_cred_ready = true;
+            s->wifi_pwd_open = false;
+            push_cc_action(s, DOCK_CC_ACT_WIFI_CONNECT_CRED, 0);
+            trigger_haptic(s, 30);
+        }
         return;
     }
 
@@ -2315,6 +2450,7 @@ void app_dock_ui_set_control_center(app_dock_ui_handle_t handle, bool open, dock
     if (!open) {
         handle->cc_open = false;
         handle->cc_sub = DOCK_CC_SUB_NONE;
+        handle->wifi_pwd_open = false;
         handle->pet_clip = 0xFFu;
         handle->pet_last_frame_ms = 0;
     } else {
@@ -2323,6 +2459,7 @@ void app_dock_ui_set_control_center(app_dock_ui_handle_t handle, bool open, dock
         }
         if (handle->cc_sub != sub) {
             handle->cc_sub_applied = false;
+            handle->wifi_pwd_open = false;
         }
         handle->cc_open = true;
         handle->cc_sub = sub;
@@ -2521,4 +2658,31 @@ const char *app_dock_presence_to_str(dock_presence_phase_t phase)
     default:
         return "normal";
     }
+}
+
+void app_dock_ui_open_wifi_pwd(app_dock_ui_handle_t handle, const char *ssid)
+{
+    if (!handle || !ssid || !ssid[0]) {
+        return;
+    }
+    copy_str(handle->wifi_pwd_ssid, sizeof(handle->wifi_pwd_ssid), ssid);
+    handle->wifi_pwd_buf[0] = '\0';
+    handle->wifi_pwd_len = 0;
+    handle->wifi_pwd_mode = 0;
+    handle->wifi_pwd_applied = false;
+    handle->wifi_pwd_open = true;
+}
+
+bool app_dock_ui_take_wifi_cred(app_dock_ui_handle_t handle,
+                                char *ssid_out, size_t ssid_cap,
+                                char *pass_out, size_t pass_cap)
+{
+    if (!handle || !handle->pending_wifi_cred_ready) {
+        return false;
+    }
+    copy_str(ssid_out, ssid_cap, handle->pending_wifi_ssid);
+    copy_str(pass_out, pass_cap, handle->pending_wifi_pass);
+    memset(handle->pending_wifi_pass, 0, sizeof(handle->pending_wifi_pass));
+    handle->pending_wifi_cred_ready = false;
+    return ssid_out && ssid_out[0] != '\0';
 }

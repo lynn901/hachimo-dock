@@ -80,6 +80,7 @@ typedef enum {
     DOCK_CC_ACT_WIFI_TOGGLE,
     DOCK_CC_ACT_WIFI_SCAN,
     DOCK_CC_ACT_WIFI_CONNECT_ITEM,
+    DOCK_CC_ACT_WIFI_CONNECT_CRED,
     DOCK_CC_ACT_WIFI_DISCONNECT,
     DOCK_CC_ACT_BT_TOGGLE,
     DOCK_CC_ACT_BT_SCAN,
@@ -274,6 +275,10 @@ void app_dock_ui_set_bt_state(app_dock_ui_handle_t handle, bool enabled, bool co
                               bool scanning, const char *peer, const char *status,
                               const dock_cc_list_item_t *items, uint8_t count);
 bool app_dock_ui_take_cc_action(app_dock_ui_handle_t handle, dock_cc_action_t *out_action);
+void app_dock_ui_open_wifi_pwd(app_dock_ui_handle_t handle, const char *ssid);
+bool app_dock_ui_take_wifi_cred(app_dock_ui_handle_t handle,
+                                char *ssid_out, size_t ssid_cap,
+                                char *pass_out, size_t pass_cap);
 
 /** Map a state string ("idle", "thinking", "working", "waiting", "done", "error", "sleep"). */
 dock_agent_state_t app_dock_state_from_str(const char *str);
