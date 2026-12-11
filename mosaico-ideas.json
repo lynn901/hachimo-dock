@@ -1,0 +1,44 @@
+{
+  "schema": "mosaico-ideas/project-release/1",
+  "project": {
+    "title": "HachimoDock - AI 桌宠与桌面副屏",
+    "content_type": "software",
+    "category_id": 29,
+    "boards": [
+      "camera"
+    ],
+    "tags": [
+      "AI桌宠",
+      "Agent",
+      "人脸识别",
+      "番茄钟",
+      "木鱼",
+      "重力感应"
+    ]
+  },
+  "firmware": "build/hachimo_dock-system-update.irisfw",
+  "website": {
+    "readme": "website/README.md",
+    "covers": [
+      "website/cover.png",
+      "website/cover_fullscreen.png"
+    ]
+  },
+  "device": {
+    "default_locale": "zh-CN",
+    "presentations": {
+      "zh-CN": {
+        "name": "HachimoDock 桌宠",
+        "description": "西高地 AI 智能体桌宠，支持 AGY/WorkBuddy 用量积分、手势切页与下拉控制中心、人体/人脸唤醒休眠、重力旋转、低电保护、对话记录与效率套件。",
+        "font": "components/app_dock_ui/ui/fonts/NotoSansSC.ttf",
+        "icon": "website/icon.png"
+      },
+      "en": {
+        "name": "HachimoDock",
+        "description": "Westie AI Agent pet dock with AGY/WorkBuddy quota, swipe & Control Center, presence/face wake, auto-rotation, low-battery protection, DayTalk & productivity suite.",
+        "font": "components/app_dock_ui/ui/fonts/NotoSansSC.ttf",
+        "icon": "website/icon.png"
+      }
+    }
+  }
+}

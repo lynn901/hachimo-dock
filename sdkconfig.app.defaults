@@ -1,0 +1,28 @@
+# Application policy applied after the retained defaults.
+#
+# The retained partition prefix keeps the partition table at 0x8000, so only
+# 24 KiB (0x6000) is available for the bootloader. With ESP-IDF 6.2 the loader
+# overruns that window by ~300 bytes at the retained ERROR log level, so this
+# application builds it without logging. Boot diagnostics remain available
+# through Vibe Mode and ESP-Iris logs, which do not depend on the loader.
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+
+# Keep DMA/PSRAM bandwidth available alongside GSP rendering.
+CONFIG_BSP_CO5300_ENABLE_TE=n
+CONFIG_ESP_GSP_QUEUE_DEPTH=128
+
+# Image-cache budget tuned to leave PSRAM free for DVP capture + ESP-DL face detect.
+CONFIG_ESP_GSP_IMAGE_CACHE_AUTO_MIN_BYTES=1048576
+CONFIG_ESP_GSP_IMAGE_CACHE_AUTO_MAX_BYTES=4194304
+CONFIG_ESP_GSP_IMAGE_CACHE_ENTRIES=32
+
+# NimBLE lightweight BLE stack in PSRAM for Control Center BT toggle, scan & test connect.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_NVS_PERSIST=n
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
