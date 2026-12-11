@@ -920,11 +920,11 @@ static void step_auto_brightness(uint32_t t_ms)
     if (!application.auto_brightness || app_display_is_sleeping()) {
         return;
     }
-    if (application.last_touch_ms != 0 && (t_ms - application.last_touch_ms) < 5000u) {
+    if (application.last_touch_ms != 0 && (t_ms - application.last_touch_ms) < 2000u) {
         return;
     }
     if (application.last_auto_bright_ms != 0 &&
-        (t_ms - application.last_auto_bright_ms) < 1500u) {
+        (t_ms - application.last_auto_bright_ms) < 500u) {
         return;
     }
     uint8_t light_lvl = 0;
@@ -938,20 +938,26 @@ static void step_auto_brightness(uint32_t t_ms)
         application.smooth_light_init = true;
     } else {
         application.smooth_light_lvl =
-            application.smooth_light_lvl * 0.75f + (float)light_lvl * 0.25f;
+            application.smooth_light_lvl * 0.45f + (float)light_lvl * 0.55f;
     }
 
-    const int target = (int)(18.0f + (application.smooth_light_lvl * 82.0f) / 100.0f);
+    float clamped = application.smooth_light_lvl;
+    if (clamped < 0.0f) {
+        clamped = 0.0f;
+    } else if (clamped > 75.0f) {
+        clamped = 75.0f;
+    }
+    const int target = (int)(15.0f + (clamped * 85.0f) / 75.0f);
     const int cur = (int)application.bright_pct;
     const int diff = target - cur;
     const int adiff = (diff < 0) ? -diff : diff;
-    if (adiff < 12) {
+    if (adiff < 5) {
         return;
     }
 
     int next = target;
-    if (next < 18) {
-        next = 18;
+    if (next < 15) {
+        next = 15;
     } else if (next > 100) {
         next = 100;
     }

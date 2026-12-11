@@ -139,11 +139,11 @@ M1DDC_BIN = "/opt/homebrew/bin/m1ddc" if Path("/opt/homebrew/bin/m1ddc").exists(
 PC_BRIGHTNESS_CFG_PATH = Path.home() / ".hachimo_pc_brightness.json"
 DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
     "enabled": True,
-    "min_pct": 20,
+    "min_pct": 15,
     "max_pct": 95,
-    "poll_interval_s": 2.0,
-    "ema_alpha": 0.25,
-    "deadband_pct": 5,
+    "poll_interval_s": 1.0,
+    "ema_alpha": 0.6,
+    "deadband_pct": 3,
     "follow_device_switch": True,
 }
 
@@ -1634,7 +1634,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             alpha = float(cfg["ema_alpha"])
                             ema = raw_lvl if prev_ema is None else (alpha * raw_lvl + (1.0 - alpha) * float(prev_ema))
                             pc_brightness_state["ema_lvl"] = round(ema, 2)
-                            norm = (max(0.0, min(100.0, ema)) / 100.0) ** 0.75
+                            norm = (max(0.0, min(75.0, ema)) / 75.0) ** 0.85
                             min_p = int(cfg["min_pct"])
                             max_p = int(cfg["max_pct"])
                             target = int(round(min_p + (max_p - min_p) * norm))
