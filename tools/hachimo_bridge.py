@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import json
 import os
 import platform
@@ -134,6 +135,242 @@ DEFAULT_SPEAKER_MODEL = Path(
 )
 SPEAKERS_DB_PATH = Path.home() / ".hachimo_speakers.json"
 DEFAULT_WHISPER_BIN = shutil.which("whisper-cli") or "/opt/homebrew/bin/whisper-cli"
+M1DDC_BIN = "/opt/homebrew/bin/m1ddc" if Path("/opt/homebrew/bin/m1ddc").exists() else (shutil.which("m1ddc") or "")
+PC_BRIGHTNESS_CFG_PATH = Path.home() / ".hachimo_pc_brightness.json"
+DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
+    "enabled": True,
+    "min_pct": 20,
+    "max_pct": 95,
+    "poll_interval_s": 2.0,
+    "ema_alpha": 0.25,
+    "deadband_pct": 5,
+    "follow_device_switch": True,
+}
+
+
+class MacDisplayBrightnessController:
+    """Control external macOS displays via DDC/CI (m1ddc) with CoreGraphics Gamma fallback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._displays: list[dict[str, Any]] = []
+        self._gamma_used = False
+        self._cg = None
+        self._cf = None
+        if platform.system() == "Darwin":
+            try:
+                cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+                cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+                cg.CGGetActiveDisplayList.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_uint32),
+                ]
+                cg.CGGetActiveDisplayList.restype = ctypes.c_int32
+                cg.CGSetDisplayTransferByFormula.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                    ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                    ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                ]
+                cg.CGSetDisplayTransferByFormula.restype = ctypes.c_int32
+                cg.CGDisplayRestoreColorSyncSettings.argtypes = []
+                cg.CGDisplayRestoreColorSyncSettings.restype = None
+                self._cg = cg
+                self._cf = cf
+            except Exception as exc:
+                print(f"[pc-bright] CoreGraphics init error: {exc}", file=sys.stderr)
+        self.discover_displays()
+
+    def _cg_active_ids(self) -> list[int]:
+        if not self._cg:
+            return []
+        ids = (ctypes.c_uint32 * 16)()
+        cnt = ctypes.c_uint32(0)
+        if self._cg.CGGetActiveDisplayList(16, ids, ctypes.byref(cnt)) != 0:
+            return []
+        return [int(ids[i]) for i in range(cnt.value)]
+
+    def discover_displays(self) -> list[dict[str, Any]]:
+        active_ids = set(self._cg_active_ids())
+        ddc_entries: list[dict[str, Any]] = []
+        matched_cg: set[int] = set()
+        if M1DDC_BIN:
+            try:
+                proc = subprocess.run(
+                    [M1DDC_BIN, "display", "list", "detailed"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                cur: dict[str, Any] | None = None
+                parsed: list[dict[str, Any]] = []
+                for line in proc.stdout.splitlines():
+                    m = re.match(r"^\s*\[(\d+)\]\s+(.+?)\s+\(([0-9A-Fa-f-]+)\)\s*$", line)
+                    if m:
+                        if cur is not None:
+                            parsed.append(cur)
+                        cur = {
+                            "ddc_id": m.group(1),
+                            "name": m.group(2).strip(),
+                            "uuid": m.group(3).upper(),
+                            "cg_id": None,
+                        }
+                        continue
+                    if cur is not None:
+                        dm = re.match(r"^\s*-\s*Display ID:\s*(\d+)\s*$", line)
+                        if dm:
+                            cur["cg_id"] = int(dm.group(1))
+                if cur is not None:
+                    parsed.append(cur)
+
+                for item in parsed:
+                    ddc_idx = item["ddc_id"]
+                    cg_id = item["cg_id"]
+                    if cg_id is not None:
+                        matched_cg.add(cg_id)
+                    probe = subprocess.run(
+                        [M1DDC_BIN, "display", ddc_idx, "get", "luminance"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                    )
+                    ddc_ok = False
+                    cur_lum = None
+                    if probe.returncode == 0:
+                        val_s = probe.stdout.strip()
+                        if val_s.isdigit():
+                            ddc_ok = True
+                            cur_lum = int(val_s)
+                    ddc_entries.append(
+                        {
+                            "ddc_id": ddc_idx,
+                            "cg_id": cg_id,
+                            "uuid": item["uuid"],
+                            "name": item["name"],
+                            "mode": "ddc" if ddc_ok else ("gamma" if cg_id is not None else "unsupported"),
+                            "initial_luminance": cur_lum,
+                            "applied_pct": None,
+                            "ok": ddc_ok or (cg_id is not None),
+                            "err": "" if ddc_ok else (probe.stderr.strip() or probe.stdout.strip() or "no_ddc"),
+                        }
+                    )
+            except Exception as exc:
+                print(f"[pc-bright] m1ddc list error: {exc}", file=sys.stderr)
+
+        for cg_id in sorted(active_ids):
+            if cg_id in matched_cg:
+                continue
+            ddc_entries.append(
+                {
+                    "ddc_id": None,
+                    "cg_id": cg_id,
+                    "uuid": "",
+                    "name": f"Display-{cg_id}",
+                    "mode": "gamma",
+                    "initial_luminance": None,
+                    "applied_pct": None,
+                    "ok": True,
+                    "err": "",
+                }
+            )
+
+        with self._lock:
+            self._displays = ddc_entries
+        return self.get_displays()
+
+    def get_displays(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(d) for d in self._displays]
+
+    def set_brightness(self, pct: int) -> list[dict[str, Any]]:
+        target = max(5, min(100, int(pct)))
+        with self._lock:
+            displays = [dict(d) for d in self._displays]
+        results: list[dict[str, Any]] = []
+        used_gamma = False
+        for d in displays:
+            mode = d.get("mode")
+            ok = False
+            err = ""
+            if mode == "ddc" and M1DDC_BIN and d.get("ddc_id"):
+                try:
+                    proc = subprocess.run(
+                        [M1DDC_BIN, "display", str(d["ddc_id"]), "set", "luminance", str(target)],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                    )
+                    ok = (proc.returncode == 0)
+                    if not ok:
+                        err = proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
+                except Exception as exc:
+                    err = str(exc)
+            elif mode == "gamma" and self._cg and d.get("cg_id") is not None:
+                scale = float(0.35 + 0.65 * (target / 100.0))
+                rc = self._cg.CGSetDisplayTransferByFormula(
+                    int(d["cg_id"]),
+                    0.0, scale, 1.0,
+                    0.0, scale, 1.0,
+                    0.0, scale, 1.0,
+                )
+                ok = (rc == 0)
+                if ok:
+                    used_gamma = True
+                else:
+                    err = f"cg_rc={rc}"
+            else:
+                err = "unsupported"
+            d["applied_pct"] = target if ok else d.get("applied_pct")
+            d["ok"] = ok
+            d["err"] = err
+            results.append(d)
+
+        with self._lock:
+            self._displays = [dict(r) for r in results]
+            if used_gamma:
+                self._gamma_used = True
+        return results
+
+    def restore_gamma(self) -> None:
+        with self._lock:
+            was_used = self._gamma_used
+            self._gamma_used = False
+        if was_used and self._cg:
+            try:
+                self._cg.CGDisplayRestoreColorSyncSettings()
+            except Exception:
+                pass
+
+
+def load_pc_brightness_cfg() -> dict[str, Any]:
+    cfg = dict(DEFAULT_PC_BRIGHTNESS_CFG)
+    try:
+        if PC_BRIGHTNESS_CFG_PATH.exists():
+            raw = json.loads(PC_BRIGHTNESS_CFG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in cfg:
+                    if k in raw:
+                        cfg[k] = raw[k]
+    except Exception:
+        pass
+    cfg["enabled"] = bool(cfg["enabled"])
+    cfg["min_pct"] = max(5, min(90, int(cfg["min_pct"])))
+    cfg["max_pct"] = max(cfg["min_pct"] + 5, min(100, int(cfg["max_pct"])))
+    cfg["poll_interval_s"] = max(0.8, min(30.0, float(cfg["poll_interval_s"])))
+    cfg["ema_alpha"] = max(0.05, min(1.0, float(cfg["ema_alpha"])))
+    cfg["deadband_pct"] = max(1, min(25, int(cfg["deadband_pct"])))
+    cfg["follow_device_switch"] = bool(cfg["follow_device_switch"])
+    return cfg
+
+
+def save_pc_brightness_cfg(cfg: dict[str, Any]) -> None:
+    try:
+        PC_BRIGHTNESS_CFG_PATH.write_text(
+            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    except Exception as exc:
+        print(f"[pc-bright] save cfg failed: {exc}", file=sys.stderr)
 
 IMA_INDEX_TABLE = (-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
 IMA_STEP_TABLE = (
@@ -1014,6 +1251,18 @@ def cmd_serve(args: argparse.Namespace) -> None:
     }
     seq_counter = [0]
     device_offline = [False]
+    pc_brightness_cfg = load_pc_brightness_cfg()
+    brightness_ctrl = MacDisplayBrightnessController()
+    pc_brightness_state: dict[str, Any] = {
+        "light_ready": False,
+        "light_lvl": None,
+        "ema_lvl": None,
+        "device_auto_bright": None,
+        "target_pct": None,
+        "last_applied_pct": None,
+        "last_update_ts": 0.0,
+        "last_error": "",
+    }
 
     def send_rpc_raw_locked(method: str, payload: dict[str, Any]) -> bytes:
         try:
@@ -1355,6 +1604,48 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 except Exception as exc:
                     print(f"[quota] {exc}", file=sys.stderr)
 
+    def pc_brightness_loop() -> None:
+        while not stop_ev.is_set():
+            with state_lock:
+                cfg = dict(pc_brightness_cfg)
+            interval = float(cfg.get("poll_interval_s", 2.0))
+            if cfg.get("enabled", True):
+                try:
+                    snap = send_rpc_locked(METHOD_POLL_STATE, {})
+                    light_ready = bool(snap.get("light_ready"))
+                    light_lvl = snap.get("light_lvl")
+                    dev_auto = bool(snap.get("auto_bright", True))
+                    with state_lock:
+                        pc_brightness_state["light_ready"] = light_ready
+                        pc_brightness_state["light_lvl"] = light_lvl
+                        pc_brightness_state["device_auto_bright"] = dev_auto
+                        pc_brightness_state["last_error"] = ""
+                    if light_ready and light_lvl is not None and (
+                        not cfg.get("follow_device_switch", True) or dev_auto
+                    ):
+                        raw_lvl = float(max(0, min(100, int(light_lvl))))
+                        with state_lock:
+                            prev_ema = pc_brightness_state["ema_lvl"]
+                            alpha = float(cfg["ema_alpha"])
+                            ema = raw_lvl if prev_ema is None else (alpha * raw_lvl + (1.0 - alpha) * float(prev_ema))
+                            pc_brightness_state["ema_lvl"] = round(ema, 2)
+                            norm = (max(0.0, min(100.0, ema)) / 100.0) ** 0.75
+                            min_p = int(cfg["min_pct"])
+                            max_p = int(cfg["max_pct"])
+                            target = int(round(min_p + (max_p - min_p) * norm))
+                            pc_brightness_state["target_pct"] = target
+                            last_app = pc_brightness_state["last_applied_pct"]
+                            deadband = int(cfg["deadband_pct"])
+                        if last_app is None or abs(target - int(last_app)) >= deadband:
+                            brightness_ctrl.set_brightness(target)
+                            with state_lock:
+                                pc_brightness_state["last_applied_pct"] = target
+                                pc_brightness_state["last_update_ts"] = time.time()
+                except Exception as exc:
+                    with state_lock:
+                        pc_brightness_state["last_error"] = str(exc)
+            stop_ev.wait(interval)
+
     class BridgeHandler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: dict[str, Any]) -> None:
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1384,6 +1675,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
                         },
                         "watchers": watcher_info,
                         "quota": quota_state,
+                        "pc_brightness": {
+                            "enabled": pc_brightness_cfg["enabled"],
+                            "light_lvl": pc_brightness_state["light_lvl"],
+                            "last_applied_pct": pc_brightness_state["last_applied_pct"],
+                            "displays": len(brightness_ctrl.get_displays()),
+                        },
                     }
                 self._send(200, body)
                 return
@@ -1409,6 +1706,16 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 return
             if self.path == "/speakers":
                 self._send(200, {"ok": True, **speaker_rec.list_speakers()})
+                return
+            if self.path == "/pc-brightness":
+                with state_lock:
+                    body = {
+                        "ok": True,
+                        "config": dict(pc_brightness_cfg),
+                        "state": dict(pc_brightness_state),
+                        "displays": brightness_ctrl.get_displays(),
+                    }
+                self._send(200, body)
                 return
             if self.path == "/wifi":
                 try:
@@ -1528,6 +1835,56 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     self._send(500, {"ok": False, "err": str(exc)})
                 return
 
+            if self.path == "/pc-brightness":
+                try:
+                    if data.get("rediscover"):
+                        brightness_ctrl.discover_displays()
+                    if data.get("restore_gamma"):
+                        brightness_ctrl.restore_gamma()
+                    with state_lock:
+                        for k in ("enabled", "follow_device_switch"):
+                            if k in data:
+                                pc_brightness_cfg[k] = bool(data[k])
+                        if "min_pct" in data:
+                            pc_brightness_cfg["min_pct"] = max(5, min(90, int(data["min_pct"])))
+                        if "max_pct" in data:
+                            pc_brightness_cfg["max_pct"] = max(
+                                pc_brightness_cfg["min_pct"] + 5, min(100, int(data["max_pct"]))
+                            )
+                        if "deadband_pct" in data:
+                            pc_brightness_cfg["deadband_pct"] = max(1, min(25, int(data["deadband_pct"])))
+                        if "ema_alpha" in data:
+                            pc_brightness_cfg["ema_alpha"] = max(0.05, min(1.0, float(data["ema_alpha"])))
+                        if "poll_interval_s" in data:
+                            pc_brightness_cfg["poll_interval_s"] = max(
+                                0.8, min(30.0, float(data["poll_interval_s"]))
+                            )
+                        save_pc_brightness_cfg(pc_brightness_cfg)
+                        cfg_snap = dict(pc_brightness_cfg)
+
+                    if "set_pct" in data and data["set_pct"] is not None:
+                        pct = max(5, min(100, int(data["set_pct"])))
+                        brightness_ctrl.set_brightness(pct)
+                        with state_lock:
+                            pc_brightness_state["last_applied_pct"] = pct
+                            pc_brightness_state["target_pct"] = pct
+                            pc_brightness_state["last_update_ts"] = time.time()
+
+                    with state_lock:
+                        st_snap = dict(pc_brightness_state)
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "config": cfg_snap,
+                            "state": st_snap,
+                            "displays": brightness_ctrl.get_displays(),
+                        },
+                    )
+                except Exception as exc:
+                    self._send(400, {"ok": False, "err": str(exc)})
+                return
+
             route_map = {
                 "/approval": METHOD_APPROVAL_REQ,
                 "/control": METHOD_CONTROL,
@@ -1550,11 +1907,13 @@ def cmd_serve(args: argparse.Namespace) -> None:
     watch_worker = threading.Thread(target=transcript_watcher, daemon=True)
     quota_worker = threading.Thread(target=quota_loop, daemon=True)
     daytalk_worker = threading.Thread(target=daytalk_loop, daemon=True)
+    pc_bright_worker = threading.Thread(target=pc_brightness_loop, daemon=True)
     worker.start()
     stats_worker.start()
     watch_worker.start()
     quota_worker.start()
     daytalk_worker.start()
+    pc_bright_worker.start()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), BridgeHandler)
     print(f"HachimoDock HTTP bridge listening on http://127.0.0.1:{args.port}", flush=True)
     try:
@@ -1564,6 +1923,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
     finally:
         stop_ev.set()
         wake_ev.set()
+        brightness_ctrl.restore_gamma()
         server.server_close()
 
 
