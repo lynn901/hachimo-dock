@@ -248,11 +248,11 @@ class MacDisplayBrightnessController:
                             "cg_id": cg_id,
                             "uuid": item["uuid"],
                             "name": item["name"],
-                            "mode": "ddc" if ddc_ok else ("gamma" if cg_id is not None else "unsupported"),
+                            "mode": "ddc" if ddc_ok else "ddc-writeonly",
                             "initial_luminance": cur_lum,
                             "applied_pct": None,
-                            "ok": ddc_ok or (cg_id is not None),
-                            "err": "" if ddc_ok else (probe.stderr.strip() or probe.stdout.strip() or "no_ddc"),
+                            "ok": True,
+                            "err": "",
                         }
                     )
             except Exception as exc:
@@ -277,6 +277,11 @@ class MacDisplayBrightnessController:
 
         with self._lock:
             self._displays = ddc_entries
+        if self._cg and all(d.get("mode") != "gamma" for d in ddc_entries):
+            try:
+                self._cg.CGDisplayRestoreColorSyncSettings()
+            except Exception:
+                pass
         return self.get_displays()
 
     def get_displays(self) -> list[dict[str, Any]]:
@@ -293,7 +298,7 @@ class MacDisplayBrightnessController:
             mode = d.get("mode")
             ok = False
             err = ""
-            if mode == "ddc" and M1DDC_BIN and d.get("ddc_id"):
+            if mode in ("ddc", "ddc-writeonly") and M1DDC_BIN and d.get("ddc_id"):
                 try:
                     proc = subprocess.run(
                         [M1DDC_BIN, "display", str(d["ddc_id"]), "set", "luminance", str(target)],
