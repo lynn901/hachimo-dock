@@ -39,7 +39,7 @@ constexpr uint32_t FRAME_TIMEOUT_MS = 1200;
 constexpr int MAX_FRAME_FAILURES = 25; /* ~12 s before rebuilding the pipeline */
 constexpr uint32_t FRAME_RETRY_MS = 20;
 constexpr float MIN_FACE_SCORE = 0.55f;
-constexpr int TASK_STACK_BYTES = 12 * 1024;
+constexpr int TASK_STACK_BYTES = 6 * 1024;
 
 struct Pipeline {
     mosaico_camera_handle_t camera;

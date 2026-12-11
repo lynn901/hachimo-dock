@@ -8,6 +8,7 @@
 
 #include "app_config.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
@@ -620,6 +621,16 @@ static esp_err_t ensure_bt_init(struct app_connectivity *c)
     if (c->bt_inited) {
         return ESP_OK;
     }
+    const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t int_largest =
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "BLE init check: internal free=%u largest=%u",
+             (unsigned)int_free, (unsigned)int_largest);
+    if (int_free < 48u * 1024u) {
+        ESP_LOGW(TAG, "internal RAM too low for BLE (%u B < 48 KiB); skipping nimble_port_init",
+                 (unsigned)int_free);
+        return ESP_ERR_NO_MEM;
+    }
     s_bt_ctx = c;
     c->bt_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     const esp_err_t err = nimble_port_init();
@@ -642,10 +653,12 @@ static esp_err_t ensure_bt_init(struct app_connectivity *c)
 static void exec_bt_enable(struct app_connectivity *c)
 {
 #if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED
-    if (ensure_bt_init(c) != ESP_OK) {
+    const esp_err_t bt_err = ensure_bt_init(c);
+    if (bt_err != ESP_OK) {
         xSemaphoreTake(c->lock, portMAX_DELAY);
         c->st.bt_enabled = false;
-        copy_str(c->st.bt_status, sizeof(c->st.bt_status), "蓝牙初始化失败");
+        copy_str(c->st.bt_status, sizeof(c->st.bt_status),
+                 bt_err == ESP_ERR_NO_MEM ? "内存不足，蓝牙不可用" : "蓝牙初始化失败");
         xSemaphoreGive(c->lock);
         return;
     }
