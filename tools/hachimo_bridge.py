@@ -145,6 +145,14 @@ DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
     "ema_alpha": 0.6,
     "deadband_pct": 3,
     "follow_device_switch": True,
+    "display_calibration": {
+        "PM1402": {
+            "ddc_offset": 16.0,
+            "ddc_scale": 2.39,
+            "ddc_min": 0,
+            "ddc_max": 35,
+        }
+    },
 }
 
 
@@ -288,7 +296,9 @@ class MacDisplayBrightnessController:
         with self._lock:
             return [dict(d) for d in self._displays]
 
-    def set_brightness(self, pct: int) -> list[dict[str, Any]]:
+    def set_brightness(
+        self, pct: int, calibration: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         target = max(5, min(100, int(pct)))
         with self._lock:
             displays = [dict(d) for d in self._displays]
@@ -298,10 +308,20 @@ class MacDisplayBrightnessController:
             mode = d.get("mode")
             ok = False
             err = ""
+            ddc_val: int | None = None
             if mode in ("ddc", "ddc-writeonly") and M1DDC_BIN and d.get("ddc_id"):
+                cal = (calibration or {}).get(str(d.get("name") or ""))
+                if isinstance(cal, dict):
+                    off = float(cal.get("ddc_offset", 0.0))
+                    scale = float(cal.get("ddc_scale", 1.0)) or 1.0
+                    d_min = int(cal.get("ddc_min", 0))
+                    d_max = int(cal.get("ddc_max", 100))
+                    ddc_val = max(d_min, min(d_max, int(round((target - off) / scale))))
+                else:
+                    ddc_val = target
                 try:
                     proc = subprocess.run(
-                        [M1DDC_BIN, "display", str(d["ddc_id"]), "set", "luminance", str(target)],
+                        [M1DDC_BIN, "display", str(d["ddc_id"]), "set", "luminance", str(ddc_val)],
                         capture_output=True,
                         text=True,
                         timeout=3,
@@ -327,6 +347,7 @@ class MacDisplayBrightnessController:
             else:
                 err = "unsupported"
             d["applied_pct"] = target if ok else d.get("applied_pct")
+            d["applied_ddc"] = ddc_val if ok else d.get("applied_ddc")
             d["ok"] = ok
             d["err"] = err
             results.append(d)
@@ -366,6 +387,8 @@ def load_pc_brightness_cfg() -> dict[str, Any]:
     cfg["ema_alpha"] = max(0.05, min(1.0, float(cfg["ema_alpha"])))
     cfg["deadband_pct"] = max(1, min(25, int(cfg["deadband_pct"])))
     cfg["follow_device_switch"] = bool(cfg["follow_device_switch"])
+    if not isinstance(cfg.get("display_calibration"), dict):
+        cfg["display_calibration"] = dict(DEFAULT_PC_BRIGHTNESS_CFG["display_calibration"])
     return cfg
 
 
@@ -1642,7 +1665,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             last_app = pc_brightness_state["last_applied_pct"]
                             deadband = int(cfg["deadband_pct"])
                         if last_app is None or abs(target - int(last_app)) >= deadband:
-                            brightness_ctrl.set_brightness(target)
+                            brightness_ctrl.set_brightness(target, cfg.get("display_calibration"))
                             with state_lock:
                                 pc_brightness_state["last_applied_pct"] = target
                                 pc_brightness_state["last_update_ts"] = time.time()
@@ -1869,7 +1892,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
                     if "set_pct" in data and data["set_pct"] is not None:
                         pct = max(5, min(100, int(data["set_pct"])))
-                        brightness_ctrl.set_brightness(pct)
+                        brightness_ctrl.set_brightness(pct, cfg_snap.get("display_calibration"))
                         with state_lock:
                             pc_brightness_state["last_applied_pct"] = pct
                             pc_brightness_state["target_pct"] = pct
