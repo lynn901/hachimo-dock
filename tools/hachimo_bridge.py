@@ -139,7 +139,7 @@ M1DDC_BIN = "/opt/homebrew/bin/m1ddc" if Path("/opt/homebrew/bin/m1ddc").exists(
 PC_BRIGHTNESS_CFG_PATH = Path.home() / ".hachimo_pc_brightness.json"
 DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
     "enabled": True,
-    "min_pct": 15,
+    "min_pct": 5,
     "max_pct": 95,
     "poll_interval_s": 1.5,
     "ema_alpha": 0.20,
@@ -301,7 +301,7 @@ class MacDisplayBrightnessController:
     def set_brightness(
         self, pct: int, calibration: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
-        target = max(5, min(100, int(pct)))
+        target = max(1, min(100, int(pct)))
         with self._lock:
             displays = [dict(d) for d in self._displays]
         results: list[dict[str, Any]] = []
@@ -372,10 +372,10 @@ class MacDisplayBrightnessController:
         interval_s: float = 0.08,
         stop_ev: threading.Event | None = None,
     ) -> list[dict[str, Any]]:
-        target = max(5, min(100, int(target_pct)))
+        target = max(1, min(100, int(target_pct)))
         if start_pct is None or step_pct <= 0:
             return self.set_brightness(target, calibration)
-        cur = max(5, min(100, int(start_pct)))
+        cur = max(1, min(100, int(start_pct)))
         step = max(1, int(step_pct))
         last_res: list[dict[str, Any]] = []
         while cur != target:
@@ -416,7 +416,7 @@ def load_pc_brightness_cfg() -> dict[str, Any]:
     except Exception:
         pass
     cfg["enabled"] = bool(cfg["enabled"])
-    cfg["min_pct"] = max(5, min(90, int(cfg["min_pct"])))
+    cfg["min_pct"] = max(1, min(90, int(cfg["min_pct"])))
     cfg["max_pct"] = max(cfg["min_pct"] + 5, min(100, int(cfg["max_pct"])))
     cfg["poll_interval_s"] = max(0.8, min(30.0, float(cfg["poll_interval_s"])))
     cfg["ema_alpha"] = max(0.05, min(1.0, float(cfg["ema_alpha"])))
@@ -1918,7 +1918,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             if k in data:
                                 pc_brightness_cfg[k] = bool(data[k])
                         if "min_pct" in data:
-                            pc_brightness_cfg["min_pct"] = max(5, min(90, int(data["min_pct"])))
+                            pc_brightness_cfg["min_pct"] = max(1, min(90, int(data["min_pct"])))
                         if "max_pct" in data:
                             pc_brightness_cfg["max_pct"] = max(
                                 pc_brightness_cfg["min_pct"] + 5, min(100, int(data["max_pct"]))
@@ -1941,7 +1941,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                         cfg_snap = dict(pc_brightness_cfg)
 
                     if "set_pct" in data and data["set_pct"] is not None:
-                        pct = max(5, min(100, int(data["set_pct"])))
+                        pct = max(1, min(100, int(data["set_pct"])))
                         brightness_ctrl.set_brightness(pct, cfg_snap.get("display_calibration"))
                         with state_lock:
                             pc_brightness_state["last_applied_pct"] = pct
