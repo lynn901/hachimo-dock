@@ -153,6 +153,8 @@ DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
             "ddc_scale": 2.39,
             "ddc_min": 0,
             "ddc_max": 35,
+            "gamma_below_offset": True,
+            "gamma_min_scale": 0.55,
         }
     },
 }
@@ -311,6 +313,7 @@ class MacDisplayBrightnessController:
             ok = False
             err = ""
             ddc_val: int | None = None
+            gamma_scale: float | None = d.get("applied_gamma")
             if mode in ("ddc", "ddc-writeonly") and M1DDC_BIN and d.get("ddc_id"):
                 cal = (calibration or {}).get(str(d.get("name") or ""))
                 if isinstance(cal, dict):
@@ -336,6 +339,34 @@ class MacDisplayBrightnessController:
                             err = proc.stderr.strip() or proc.stdout.strip() or f"rc={proc.returncode}"
                     except Exception as exc:
                         err = str(exc)
+
+                if (
+                    ok
+                    and isinstance(cal, dict)
+                    and cal.get("gamma_below_offset")
+                    and self._cg
+                    and d.get("cg_id") is not None
+                ):
+                    off = float(cal.get("ddc_offset", 16.0))
+                    if target < off:
+                        g_min = max(0.30, min(0.95, float(cal.get("gamma_min_scale", 0.55))))
+                        ratio = max(0.0, min(1.0, (target - 1.0) / max(1.0, off - 1.0)))
+                        next_gamma = round(g_min + (1.0 - g_min) * ratio, 3)
+                    else:
+                        next_gamma = 1.0
+                    if d.get("applied_gamma") != next_gamma:
+                        rc = self._cg.CGSetDisplayTransferByFormula(
+                            int(d["cg_id"]),
+                            0.0, float(next_gamma), 1.0,
+                            0.0, float(next_gamma), 1.0,
+                            0.0, float(next_gamma), 1.0,
+                        )
+                        if rc == 0:
+                            gamma_scale = next_gamma
+                            if next_gamma < 1.0:
+                                used_gamma = True
+                        else:
+                            err = f"cg_rc={rc}"
             elif mode == "gamma" and self._cg and d.get("cg_id") is not None:
                 scale = float(0.35 + 0.65 * (target / 100.0))
                 rc = self._cg.CGSetDisplayTransferByFormula(
@@ -353,6 +384,7 @@ class MacDisplayBrightnessController:
                 err = "unsupported"
             d["applied_pct"] = target if ok else d.get("applied_pct")
             d["applied_ddc"] = ddc_val if ok else d.get("applied_ddc")
+            d["applied_gamma"] = gamma_scale
             d["ok"] = ok
             d["err"] = err
             results.append(d)
