@@ -382,7 +382,7 @@ static esp_err_t dispatch_poll_state(struct app_rpc *rpc, uint8_t *resp,
         "\"low_bat\":%s,\"low_bat_sec\":%u,"
         "\"cc_open\":%s,\"cc_sub\":%u,\"bright\":%u,\"vol\":%u,"
         "\"rot_locked\":%s,\"haptic_en\":%s,\"auto_bright\":%s,"
-        "\"light_ready\":%s,\"light_lvl\":%u,"
+        "\"light_ready\":%s,\"light_lvl\":%u,\"light_raw\":%d,"
         "\"wifi_en\":%s,\"wifi_conn\":%s,\"wifi_ip\":\"%s\",\"bt_en\":%s,\"bt_conn\":%s,"
         "\"conn_mode\":\"%s\",\"http_port\":%u,"
         "\"agy_ok\":%s,\"agy_5h\":%u,\"agy_wk\":%u,\"wb_ok\":%s,\"wb_val\":\"%s\","
@@ -412,6 +412,7 @@ static esp_err_t dispatch_poll_state(struct app_rpc *rpc, uint8_t *resp,
         snap.auto_brightness ? "true" : "false",
         hw.light_ready ? "true" : "false",
         (unsigned)hw.light_level,
+        hw.light_raw,
         snap.wifi_enabled ? "true" : "false", hw.wifi_connected ? "true" : "false",
         hw.wifi_ip ? hw.wifi_ip : "",
         snap.bt_enabled ? "true" : "false", hw.bt_connected ? "true" : "false",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include <math.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -983,7 +984,7 @@ static void step_auto_brightness(uint32_t t_ms)
         application.smooth_light_init = true;
     } else {
         application.smooth_light_lvl =
-            application.smooth_light_lvl * 0.80f + (float)light_lvl * 0.20f;
+            application.smooth_light_lvl * 0.75f + (float)light_lvl * 0.25f;
     }
 
     if (application.last_bright_apply_ms != 0 &&
@@ -994,20 +995,21 @@ static void step_auto_brightness(uint32_t t_ms)
     float clamped = application.smooth_light_lvl;
     if (clamped < 0.0f) {
         clamped = 0.0f;
-    } else if (clamped > 85.0f) {
-        clamped = 85.0f;
+    } else if (clamped > 100.0f) {
+        clamped = 100.0f;
     }
-    int computed = (int)(12.0f + (clamped * 73.0f) / 85.0f);
+    const float norm = powf(clamped / 100.0f, 1.15f);
+    int computed = (int)lroundf(12.0f + norm * 76.0f);
     if (computed < 12) {
         computed = 12;
-    } else if (computed > 85) {
-        computed = 85;
+    } else if (computed > 88) {
+        computed = 88;
     }
 
     const int cur = (int)application.bright_pct;
     const int diff = computed - cur;
     const int adiff = (diff < 0) ? -diff : diff;
-    if (adiff < 15) {
+    if (adiff < 10) {
         return;
     }
 
@@ -1126,7 +1128,9 @@ static void brain_task(void *arg)
             app_hw_imu_state_t imu = {};
             app_hardware_get_imu(application.hardware, &imu);
             uint8_t light_lvl = 0;
-            const bool light_ready = app_hardware_get_ambient_light(application.hardware, &light_lvl, NULL);
+            int light_raw = 0;
+            const bool light_ready =
+                app_hardware_get_ambient_light(application.hardware, &light_lvl, &light_raw);
             app_dock_ui_set_auto_brightness(application.controller, application.auto_brightness,
                                             light_ready, light_lvl);
             app_audio_rec_status_t mic_st = {};
@@ -1176,6 +1180,7 @@ static void brain_task(void *arg)
                 .bt_connected = conn_st.bt_connected,
                 .light_ready = light_ready,
                 .light_level = light_lvl,
+                .light_raw = light_raw,
                 .mic_ready = mic_st.ready,
                 .mic_enabled = mic_st.enabled,
                 .mic_speaking = mic_st.speaking,

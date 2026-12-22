@@ -107,6 +107,7 @@ typedef struct {
     bool bt_connected;
     bool light_ready;
     uint8_t light_level;
+    int light_raw;
     bool mic_ready;
     bool mic_enabled;
     bool mic_speaking;

@@ -189,12 +189,14 @@ PC_BRIGHTNESS_CFG_PATH = Path.home() / ".hachimo_pc_brightness.json"
 DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
     "enabled": True,
     "min_pct": 5,
-    "max_pct": 95,
-    "poll_interval_s": 4.0,
-    "ema_alpha": 0.20,
-    "deadband_pct": 8,
-    "ramp_step_pct": 3,
-    "ramp_interval_s": 0.08,
+    "max_pct": 92,
+    "light_max_lvl": 100.0,
+    "curve_gamma": 1.15,
+    "poll_interval_s": 2.5,
+    "ema_alpha": 0.30,
+    "deadband_pct": 5,
+    "ramp_step_pct": 2,
+    "ramp_interval_s": 0.06,
     "follow_device_switch": True,
     "display_calibration": {
         "Q2789": {
@@ -1983,6 +1985,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
     pc_brightness_state: dict[str, Any] = {
         "light_ready": False,
         "light_lvl": None,
+        "light_raw": None,
         "ema_lvl": None,
         "device_auto_bright": None,
         "target_pct": None,
@@ -2372,10 +2375,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     snap = send_rpc_locked(METHOD_POLL_STATE, {})
                     light_ready = bool(snap.get("light_ready"))
                     light_lvl = snap.get("light_lvl")
+                    light_raw = snap.get("light_raw")
                     dev_auto = bool(snap.get("auto_bright", True))
                     with state_lock:
                         pc_brightness_state["light_ready"] = light_ready
                         pc_brightness_state["light_lvl"] = light_lvl
+                        pc_brightness_state["light_raw"] = light_raw
                         pc_brightness_state["device_auto_bright"] = dev_auto
                         pc_brightness_state["last_error"] = ""
                     if light_ready and light_lvl is not None and (
@@ -2387,7 +2392,9 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             alpha = float(cfg["ema_alpha"])
                             ema = raw_lvl if prev_ema is None else (alpha * raw_lvl + (1.0 - alpha) * float(prev_ema))
                             pc_brightness_state["ema_lvl"] = round(ema, 2)
-                            norm = (max(0.0, min(75.0, ema)) / 75.0) ** 0.85
+                            max_lvl = max(20.0, min(100.0, float(cfg.get("light_max_lvl", 100.0))))
+                            gamma = max(0.5, min(2.5, float(cfg.get("curve_gamma", 1.15))))
+                            norm = (max(0.0, min(max_lvl, ema)) / max_lvl) ** gamma
                             min_p = int(cfg["min_pct"])
                             max_p = int(cfg["max_pct"])
                             target = int(round(min_p + (max_p - min_p) * norm))
@@ -2761,6 +2768,14 @@ setInterval(refresh,3000);
                             )
                         if "deadband_pct" in data:
                             pc_brightness_cfg["deadband_pct"] = max(1, min(25, int(data["deadband_pct"])))
+                        if "light_max_lvl" in data:
+                            pc_brightness_cfg["light_max_lvl"] = max(20.0, min(100.0, float(data["light_max_lvl"])))
+                        if "curve_gamma" in data:
+                            pc_brightness_cfg["curve_gamma"] = max(0.5, min(2.5, float(data["curve_gamma"])))
+                        if "ema_alpha" in data:
+                            pc_brightness_cfg["ema_alpha"] = max(0.05, min(0.95, float(data["ema_alpha"])))
+                        if "poll_interval_s" in data:
+                            pc_brightness_cfg["poll_interval_s"] = max(0.5, min(30.0, float(data["poll_interval_s"])))
                         if "ramp_step_pct" in data:
                             pc_brightness_cfg["ramp_step_pct"] = max(1, min(20, int(data["ramp_step_pct"])))
                         if "ramp_interval_s" in data:
