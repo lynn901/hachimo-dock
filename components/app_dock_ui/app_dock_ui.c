@@ -17,12 +17,9 @@
 #define PET_DOUBLE_TAP_MS 400u
 #define PET_DECODE_TIMEOUT_MS 600u
 #define HAPPY_BURST_MS 3200u
-#define MUYU_ANIM_MS 220u
-#define MUYU_AUTO_INTERVAL_MS 1000u
 #define ASK_SPIN_MS 350u
-#define PC_STALE_MS 25000u
-#define POMO_FOCUS_SEC (25u * 60u)
-#define POMO_BREAK_SEC (5u * 60u)
+#define AGENT_BUSY_STALE_MS 90000u
+#define AGENT_DONE_STALE_MS 20000u
 #define DEFAULT_APPROVAL_TTL_MS 30000u
 #define SWIPE_LOCK_DX_PX 28
 #define SWIPE_COMMIT_DX_PX 64
@@ -60,23 +57,19 @@ static const answer_entry_t s_answers[] = {
 
 enum {
     VIS_PAGE_PET = 1u << 0,
-    VIS_PAGE_FOCUS = 1u << 1,
-    VIS_PAGE_MUYU = 1u << 2,
-    VIS_PAGE_PC = 1u << 3,
-    VIS_PAGE_ASK = 1u << 4,
-    VIS_APPROVAL = 1u << 5,
-    VIS_MUYU_PLUS = 1u << 6,
-    VIS_PET_FULLSCREEN = 1u << 7,
-    VIS_LOW_BAT = 1u << 8,
-    VIS_CC_MAIN = 1u << 9,
-    VIS_CC_SUB = 1u << 10,
-    VIS_CC_ITEM_0 = 1u << 11,
-    VIS_CC_ITEM_1 = 1u << 12,
-    VIS_CC_ITEM_2 = 1u << 13,
-    VIS_CC_ITEM_3 = 1u << 14,
-    VIS_QUOTA_DUAL = 1u << 15,
-    VIS_QUOTA_SINGLE = 1u << 16,
-    VIS_WIFI_PWD = 1u << 17,
+    VIS_PAGE_ASK = 1u << 1,
+    VIS_APPROVAL = 1u << 2,
+    VIS_PET_FULLSCREEN = 1u << 3,
+    VIS_LOW_BAT = 1u << 4,
+    VIS_CC_MAIN = 1u << 5,
+    VIS_CC_SUB = 1u << 6,
+    VIS_CC_ITEM_0 = 1u << 7,
+    VIS_CC_ITEM_1 = 1u << 8,
+    VIS_CC_ITEM_2 = 1u << 9,
+    VIS_CC_ITEM_3 = 1u << 10,
+    VIS_QUOTA_DUAL = 1u << 11,
+    VIS_QUOTA_SINGLE = 1u << 12,
+    VIS_WIFI_PWD = 1u << 13,
 };
 
 static const char *const k_wifi_kb_maps[3] = {
@@ -87,21 +80,11 @@ static const char *const k_wifi_kb_maps[3] = {
 
 typedef struct {
     uint32_t vis_mask;
-    int16_t muyu_body_y;
-    int16_t muyu_mallet_x;
-    int16_t muyu_mallet_y;
-    int16_t muyu_plus_y;
-    int16_t pomo_arc_val;
-    int16_t cpu_val;
-    int16_t mem_val;
-    int16_t bat_val;
     int16_t appr_ttl_val;
     int16_t low_bat_bar_val;
     uint32_t pill_col;
     uint32_t slot_btn_col[DOCK_MAX_AGENTS];
     uint32_t slot_dot_col[DOCK_MAX_AGENTS];
-    uint32_t pomo_start_col;
-    uint32_t muyu_auto_col;
     uint32_t cc_pwr_dot_col;
     uint32_t cc_wifi_col;
     uint32_t cc_wifi_dot_col;
@@ -117,6 +100,8 @@ typedef struct {
     uint32_t cc_auto_bright_dot_col;
     uint32_t cc_mic_col;
     uint32_t cc_mic_dot_col;
+    uint32_t cc_conn_col;
+    uint32_t cc_conn_dot_col;
     uint32_t cc_sub_toggle_col;
     uint32_t cc_item_col[DOCK_CC_MAX_ITEMS];
     int16_t cc_bright_val;
@@ -133,18 +118,6 @@ typedef struct {
     char qs_title[DOCK_QUOTA_TEXT_MAX];
     char qs_val[DOCK_QUOTA_TEXT_MAX];
     char qs_sub[DOCK_QUOTA_TEXT_MAX];
-    char pomo_phase[24];
-    char pomo_time[12];
-    char pomo_done[24];
-    char pomo_start[12];
-    char pomo_mode[12];
-    char muyu_count[24];
-    char muyu_auto[20];
-    char pc_conn[36];
-    char pc_cpu[12];
-    char pc_mem[12];
-    char pc_bat[16];
-    char pc_host[48];
     char ask_cat[16];
     char ask_ans[48];
     char ask_note[160];
@@ -158,6 +131,7 @@ typedef struct {
     char cc_haptic_sub[16];
     char cc_auto_bright[24];
     char cc_mic_sub[24];
+    char cc_conn_sub[28];
     char cc_bright_lbl[12];
     char cc_vol_lbl[12];
     char cc_sub_title[24];
@@ -177,7 +151,7 @@ struct app_dock_ui {
     dock_page_t page;
     uint8_t active_slot;
     dock_agent_slot_t slots[DOCK_MAX_AGENTS];
-    dock_pc_stats_t pc;
+    uint32_t slot_updated_ms[DOCK_MAX_AGENTS];
     dock_approval_state_t approval;
 
     bool demo_mode;
@@ -244,6 +218,9 @@ struct app_dock_ui {
     char bt_status[48];
     uint8_t bt_count;
     dock_cc_list_item_t bt_items[DOCK_CC_MAX_ITEMS];
+    dock_conn_mode_t conn_mode;
+    bool conn_wifi_ok;
+    char conn_wifi_ip[16];
     dock_cc_action_t cc_acts[CC_ACT_QUEUE_LEN];
     uint8_t cc_act_head;
     uint8_t cc_act_tail;
@@ -267,17 +244,6 @@ struct app_dock_ui {
     uint32_t pet_decode_started_ms;
     bool pet_last_bind_fullscreen;
     atomic_bool pet_decode_busy;
-
-    bool pomo_running;
-    bool pomo_break;
-    uint16_t pomo_remain_sec;
-    uint16_t pomo_completed;
-    uint32_t pomo_last_sec_ms;
-
-    uint32_t merit;
-    bool muyu_auto;
-    uint32_t muyu_hit_ms;
-    uint32_t muyu_last_auto_ms;
 
     int16_t ask_index;
     bool ask_spinning;
@@ -554,26 +520,6 @@ static void sync_led_feedback(struct app_dock_ui *s, uint32_t now_ms)
         s->led_mode = DOCK_LED_SOLID;
         return;
     }
-    if (s->page == DOCK_PAGE_MUYU && (now_ms - s->muyu_hit_ms) < MUYU_ANIM_MS) {
-        s->led_r = 245;
-        s->led_g = 185;
-        s->led_b = 90;
-        s->led_mode = DOCK_LED_PULSE;
-        return;
-    }
-    if (s->page == DOCK_PAGE_FOCUS && s->pomo_running) {
-        if (s->pomo_break) {
-            s->led_r = 52;
-            s->led_g = 211;
-            s->led_b = 153;
-        } else {
-            s->led_r = 245;
-            s->led_g = 165;
-            s->led_b = 85;
-        }
-        s->led_mode = DOCK_LED_BREATHE;
-        return;
-    }
     const dock_agent_state_t st = s->slots[s->active_slot].state;
     switch (st) {
     case DOCK_AGENT_THINKING:
@@ -725,52 +671,37 @@ static void step_timers(struct app_dock_ui *s, uint32_t now_ms)
         }
     }
 
-    if (s->pomo_running) {
-        if (s->pomo_last_sec_ms == 0) {
-            s->pomo_last_sec_ms = now_ms;
-        }
-        while (s->pomo_running && (now_ms - s->pomo_last_sec_ms) >= 1000u) {
-            s->pomo_last_sec_ms += 1000u;
-            if (s->pomo_remain_sec > 0) {
-                s->pomo_remain_sec--;
-            }
-            if (s->pomo_remain_sec == 0) {
-                trigger_haptic(s, 180);
-                if (!s->pomo_break) {
-                    s->pomo_completed++;
-                    s->pomo_break = true;
-                    s->pomo_remain_sec = POMO_BREAK_SEC;
-                } else {
-                    s->pomo_break = false;
-                    s->pomo_remain_sec = POMO_FOCUS_SEC;
-                    s->pomo_running = false;
-                }
-            }
-        }
-    }
-
-    if (s->page == DOCK_PAGE_MUYU && s->muyu_auto) {
-        if ((now_ms - s->muyu_last_auto_ms) >= MUYU_AUTO_INTERVAL_MS) {
-            s->muyu_last_auto_ms = now_ms;
-            s->merit++;
-            s->muyu_hit_ms = now_ms;
-            trigger_haptic(s, 32);
-        }
-    }
-
     if (s->ask_spinning && now_ms >= s->ask_spin_until_ms) {
         s->ask_spinning = false;
         s->ask_index = (int16_t)(rng_next(s) % ANSWER_COUNT);
         trigger_haptic(s, 45);
     }
 
-    if (s->pc.online && !s->demo_mode && s->pc.updated_ms > 0 &&
-        (now_ms - s->pc.updated_ms) > PC_STALE_MS) {
-        s->pc.online = false;
-    }
-
     if (s->pet_tap_armed && (now_ms - s->pet_last_tap_ms) > PET_DOUBLE_TAP_MS) {
         s->pet_tap_armed = false;
+    }
+
+    if (!s->demo_mode) {
+        for (int i = 0; i < DOCK_MAX_AGENTS; ++i) {
+            if (s->slot_updated_ms[i] == 0) {
+                continue;
+            }
+            const uint32_t age = now_ms - s->slot_updated_ms[i];
+            if ((s->slots[i].state == DOCK_AGENT_THINKING ||
+                 s->slots[i].state == DOCK_AGENT_WORKING) &&
+                age >= AGENT_BUSY_STALE_MS) {
+                s->slots[i].state = DOCK_AGENT_IDLE;
+                snprintf(s->slots[i].bubble, sizeof(s->slots[i].bubble),
+                         "%s 空闲待命中。", s->slots[i].name);
+                s->slot_updated_ms[i] = 0;
+            } else if (s->slots[i].state == DOCK_AGENT_DONE &&
+                       age >= AGENT_DONE_STALE_MS) {
+                s->slots[i].state = DOCK_AGENT_IDLE;
+                snprintf(s->slots[i].bubble, sizeof(s->slots[i].bubble),
+                         "%s 已完成任务，待命中。", s->slots[i].name);
+                s->slot_updated_ms[i] = 0;
+            }
+        }
     }
 }
 
@@ -779,15 +710,6 @@ static void compute_render(struct app_dock_ui *s, uint32_t now_ms, dock_render_t
     memset(out, 0, sizeof(*out));
 
     switch (s->page) {
-    case DOCK_PAGE_FOCUS:
-        out->vis_mask |= VIS_PAGE_FOCUS;
-        break;
-    case DOCK_PAGE_MUYU:
-        out->vis_mask |= VIS_PAGE_MUYU;
-        break;
-    case DOCK_PAGE_PC:
-        out->vis_mask |= VIS_PAGE_PC;
-        break;
     case DOCK_PAGE_ASK:
         out->vis_mask |= VIS_PAGE_ASK;
         break;
@@ -829,10 +751,12 @@ static void compute_render(struct app_dock_ui *s, uint32_t now_ms, dock_render_t
 
     if (s->demo_mode) {
         copy_str(out->mode_lbl, sizeof(out->mode_lbl), "演示模式");
-    } else if (s->pc.online) {
+    } else if (s->conn_mode == DOCK_CONN_WIFI) {
+        copy_str(out->mode_lbl, sizeof(out->mode_lbl), "Wi-Fi 实时");
+    } else if (s->conn_mode == DOCK_CONN_USB) {
         copy_str(out->mode_lbl, sizeof(out->mode_lbl), "USB 实时");
     } else {
-        copy_str(out->mode_lbl, sizeof(out->mode_lbl), "本地模式");
+        copy_str(out->mode_lbl, sizeof(out->mode_lbl), "自动实时");
     }
 
     if (s->presence_phase == DOCK_PRESENCE_WELCOME) {
@@ -875,60 +799,10 @@ static void compute_render(struct app_dock_ui *s, uint32_t now_ms, dock_render_t
                  s->wb_quota_valid && s->wb_sub[0] ? s->wb_sub : "等待同步");
     } else {
         out->vis_mask |= VIS_QUOTA_SINGLE;
-        copy_str(out->qs_title, sizeof(out->qs_title), "AGENT 3 用量");
-        copy_str(out->qs_val, sizeof(out->qs_val), "--");
-        copy_str(out->qs_sub, sizeof(out->qs_sub), "等待接入");
+        copy_str(out->qs_title, sizeof(out->qs_title), "DSH 状态");
+        copy_str(out->qs_val, sizeof(out->qs_val), state_zh_label(s->slots[2].state));
+        copy_str(out->qs_sub, sizeof(out->qs_sub), "DeepSeek Harness");
     }
-
-    /* Pomodoro page */
-    const uint16_t total_sec = s->pomo_break ? POMO_BREAK_SEC : POMO_FOCUS_SEC;
-    out->pomo_arc_val = clamp16((int32_t)s->pomo_remain_sec * 1000 / (int32_t)total_sec, 0, 1000);
-    snprintf(out->pomo_phase, sizeof(out->pomo_phase), "%s  #%u",
-             s->pomo_break ? "休息中" : "专注中", (unsigned)(s->pomo_completed + 1u));
-    snprintf(out->pomo_time, sizeof(out->pomo_time), "%02u:%02u",
-             (unsigned)(s->pomo_remain_sec / 60u), (unsigned)(s->pomo_remain_sec % 60u));
-    snprintf(out->pomo_done, sizeof(out->pomo_done), "已完成 %u 次", (unsigned)s->pomo_completed);
-    copy_str(out->pomo_start, sizeof(out->pomo_start), s->pomo_running ? "暂停" : "开始");
-    out->pomo_start_col = s->pomo_running ? 0x38BDF8u : 0xD99B52u;
-    copy_str(out->pomo_mode, sizeof(out->pomo_mode), s->pomo_break ? "5分" : "25分");
-
-    /* Wooden Fish page */
-    snprintf(out->muyu_count, sizeof(out->muyu_count), "功德  %lu", (unsigned long)s->merit);
-    copy_str(out->muyu_auto, sizeof(out->muyu_auto), s->muyu_auto ? "自动敲击: 开" : "自动敲击: 关");
-    out->muyu_auto_col = s->muyu_auto ? 0xD99B52u : 0x241C16u;
-
-    const uint32_t hit_dt = (s->muyu_hit_ms > 0) ? (now_ms - s->muyu_hit_ms) : MUYU_ANIM_MS;
-    if (hit_dt < MUYU_ANIM_MS) {
-        const float k = 1.0f - (float)hit_dt / (float)MUYU_ANIM_MS;
-        out->vis_mask |= VIS_MUYU_PLUS;
-        out->muyu_body_y = clamp16(36 + ((int32_t)lroundf(8.0f * k) & ~3), 28, 48);
-        out->muyu_mallet_x = clamp16(248 - ((int32_t)lroundf(40.0f * k) & ~3), 188, 268);
-        out->muyu_mallet_y = clamp16(8 + ((int32_t)lroundf(36.0f * k) & ~3), 4, 56);
-        out->muyu_plus_y = clamp16(28 - ((int32_t)lroundf(24.0f * (1.0f - k)) & ~3), 4, 44);
-    } else {
-        out->muyu_body_y = 36;
-        out->muyu_mallet_x = 248;
-        out->muyu_mallet_y = 8;
-        out->muyu_plus_y = 16;
-    }
-
-    /* PC Monitor page */
-    out->cpu_val = clamp16(s->pc.cpu_pct, 0, 100);
-    out->mem_val = clamp16(s->pc.mem_pct, 0, 100);
-    out->bat_val = clamp16(s->pc.bat_pct, 0, 100);
-    snprintf(out->pc_cpu, sizeof(out->pc_cpu), "%u%%", (unsigned)out->cpu_val);
-    snprintf(out->pc_mem, sizeof(out->pc_mem), "%u%%", (unsigned)out->mem_val);
-    snprintf(out->pc_bat, sizeof(out->pc_bat), "%u%%%s", (unsigned)out->bat_val,
-             s->pc.charging ? " 充电中" : "");
-    if (s->pc.online) {
-        snprintf(out->pc_conn, sizeof(out->pc_conn), "USB 实时 - %s", s->pc.clock_str);
-    } else if (s->demo_mode) {
-        copy_str(out->pc_conn, sizeof(out->pc_conn), "演示模式");
-    } else {
-        copy_str(out->pc_conn, sizeof(out->pc_conn), "等待电脑桥接");
-    }
-    snprintf(out->pc_host, sizeof(out->pc_host), "主机: %s",
-             s->pc.host[0] ? s->pc.host : "等待桥接");
 
     /* Answer Book page */
     if (s->ask_spinning) {
@@ -1075,6 +949,26 @@ static void compute_render(struct app_dock_ui *s, uint32_t now_ms, dock_render_t
                 copy_str(out->cc_mic_sub, sizeof(out->cc_mic_sub), "监听中");
             }
         }
+        if (s->conn_mode == DOCK_CONN_USB) {
+            out->cc_conn_col = 0x1B2838u;
+            out->cc_conn_dot_col = 0x60A5FAu;
+            copy_str(out->cc_conn_sub, sizeof(out->cc_conn_sub), "仅 USB 模式");
+        } else if (s->conn_mode == DOCK_CONN_WIFI) {
+            if (s->conn_wifi_ok && s->conn_wifi_ip[0] != '\0') {
+                out->cc_conn_col = 0x281E3Bu;
+                out->cc_conn_dot_col = 0xA78BFAu;
+                snprintf(out->cc_conn_sub, sizeof(out->cc_conn_sub), "WiFi · %.15s", s->conn_wifi_ip);
+            } else {
+                out->cc_conn_col = 0x332418u;
+                out->cc_conn_dot_col = 0xF59E0Bu;
+                copy_str(out->cc_conn_sub, sizeof(out->cc_conn_sub), "WiFi 未连接");
+            }
+        } else {
+            out->cc_conn_col = 0x262033u;
+            out->cc_conn_dot_col = 0x34D399u;
+            copy_str(out->cc_conn_sub, sizeof(out->cc_conn_sub),
+                     s->conn_wifi_ok ? "自动 · USB/WiFi" : "自动 · USB");
+        }
         out->cc_scroll_y = (int16_t)(clamp16(s->cc_scroll_y, CC_SCROLL_MIN_Y, 0) & ~3);
 
         out->cc_bright_val = clamp16(s->cc_brightness, 10, 100);
@@ -1158,15 +1052,6 @@ static void apply_render(struct app_dock_ui *s, const dock_render_t *n)
 
     if (first || (diff & VIS_PAGE_PET)) {
         set_vis(s, GSP_DOCK_OBJ_KEY_PAGE_PET, (n->vis_mask & VIS_PAGE_PET) != 0);
-    }
-    if (first || (diff & VIS_PAGE_FOCUS)) {
-        set_vis(s, GSP_DOCK_OBJ_KEY_PAGE_FOCUS, (n->vis_mask & VIS_PAGE_FOCUS) != 0);
-    }
-    if (first || (diff & VIS_PAGE_MUYU)) {
-        set_vis(s, GSP_DOCK_OBJ_KEY_PAGE_MUYU, (n->vis_mask & VIS_PAGE_MUYU) != 0);
-    }
-    if (first || (diff & VIS_PAGE_PC)) {
-        set_vis(s, GSP_DOCK_OBJ_KEY_PAGE_PC, (n->vis_mask & VIS_PAGE_PC) != 0);
     }
     if (first || (diff & VIS_PAGE_ASK)) {
         set_vis(s, GSP_DOCK_OBJ_KEY_PAGE_ASK, (n->vis_mask & VIS_PAGE_ASK) != 0);
@@ -1265,88 +1150,6 @@ static void apply_render(struct app_dock_ui *s, const dock_render_t *n)
             }
         }
         s->page_applied[DOCK_PAGE_PET] = true;
-    }
-
-    if (n->vis_mask & VIS_PAGE_FOCUS) {
-        const bool pfirst = !s->page_applied[DOCK_PAGE_FOCUS] || ((diff & VIS_PAGE_FOCUS) != 0);
-        if (pfirst || p->pomo_arc_val != n->pomo_arc_val) {
-            note_err(s, gsp_dock_pomo_arc_set_value(s->ui, n->pomo_arc_val));
-        }
-        if (pfirst || strcmp(p->pomo_phase, n->pomo_phase) != 0) {
-            note_err(s, gsp_dock_pomo_phase_lbl_set_text(s->ui, n->pomo_phase));
-        }
-        if (pfirst || strcmp(p->pomo_time, n->pomo_time) != 0) {
-            note_err(s, gsp_dock_pomo_time_lbl_set_text(s->ui, n->pomo_time));
-        }
-        if (pfirst || strcmp(p->pomo_done, n->pomo_done) != 0) {
-            note_err(s, gsp_dock_pomo_done_lbl_set_text(s->ui, n->pomo_done));
-        }
-        if (pfirst || strcmp(p->pomo_start, n->pomo_start) != 0) {
-            note_err(s, gsp_dock_pomo_start_lbl_set_text(s->ui, n->pomo_start));
-        }
-        if (pfirst || p->pomo_start_col != n->pomo_start_col) {
-            set_col(s, GSP_DOCK_OBJ_KEY_POMO_START_BTN, n->pomo_start_col);
-        }
-        if (pfirst || strcmp(p->pomo_mode, n->pomo_mode) != 0) {
-            note_err(s, gsp_dock_pomo_mode_lbl_set_text(s->ui, n->pomo_mode));
-        }
-        s->page_applied[DOCK_PAGE_FOCUS] = true;
-    }
-
-    if (n->vis_mask & VIS_PAGE_MUYU) {
-        const bool pfirst = !s->page_applied[DOCK_PAGE_MUYU] || ((diff & VIS_PAGE_MUYU) != 0);
-        if (pfirst || strcmp(p->muyu_count, n->muyu_count) != 0) {
-            note_err(s, gsp_dock_muyu_count_lbl_set_text(s->ui, n->muyu_count));
-        }
-        if (pfirst || strcmp(p->muyu_auto, n->muyu_auto) != 0) {
-            note_err(s, gsp_dock_muyu_auto_lbl_set_text(s->ui, n->muyu_auto));
-        }
-        if (pfirst || p->muyu_auto_col != n->muyu_auto_col) {
-            set_col(s, GSP_DOCK_OBJ_KEY_MUYU_AUTO_BTN, n->muyu_auto_col);
-        }
-        if (pfirst || (diff & VIS_MUYU_PLUS)) {
-            set_vis(s, GSP_DOCK_OBJ_KEY_MUYU_PLUS_BOX, (n->vis_mask & VIS_MUYU_PLUS) != 0);
-        }
-        if (pfirst || p->muyu_plus_y != n->muyu_plus_y) {
-            note_err(s, gsp_dock_muyu_plus_box_set_y(s->ui, n->muyu_plus_y));
-        }
-        if (pfirst || p->muyu_body_y != n->muyu_body_y) {
-            note_err(s, gsp_dock_muyu_body_set_y(s->ui, n->muyu_body_y));
-        }
-        if (pfirst || p->muyu_mallet_x != n->muyu_mallet_x || p->muyu_mallet_y != n->muyu_mallet_y) {
-            note_err(s, gsp_dock_muyu_mallet_set_x(s->ui, n->muyu_mallet_x));
-            note_err(s, gsp_dock_muyu_mallet_set_y(s->ui, n->muyu_mallet_y));
-        }
-        s->page_applied[DOCK_PAGE_MUYU] = true;
-    }
-
-    if (n->vis_mask & VIS_PAGE_PC) {
-        const bool pfirst = !s->page_applied[DOCK_PAGE_PC] || ((diff & VIS_PAGE_PC) != 0);
-        if (pfirst || strcmp(p->pc_conn, n->pc_conn) != 0) {
-            note_err(s, gsp_dock_pc_conn_lbl_set_text(s->ui, n->pc_conn));
-        }
-        if (pfirst || strcmp(p->pc_cpu, n->pc_cpu) != 0) {
-            note_err(s, gsp_dock_pc_cpu_lbl_set_text(s->ui, n->pc_cpu));
-        }
-        if (pfirst || strcmp(p->pc_mem, n->pc_mem) != 0) {
-            note_err(s, gsp_dock_pc_mem_lbl_set_text(s->ui, n->pc_mem));
-        }
-        if (pfirst || strcmp(p->pc_bat, n->pc_bat) != 0) {
-            note_err(s, gsp_dock_pc_bat_lbl_set_text(s->ui, n->pc_bat));
-        }
-        if (pfirst || strcmp(p->pc_host, n->pc_host) != 0) {
-            note_err(s, gsp_dock_pc_host_lbl_set_text(s->ui, n->pc_host));
-        }
-        if (pfirst || p->cpu_val != n->cpu_val) {
-            note_err(s, gsp_dock_pc_cpu_bar_set_value(s->ui, n->cpu_val));
-        }
-        if (pfirst || p->mem_val != n->mem_val) {
-            note_err(s, gsp_dock_pc_mem_bar_set_value(s->ui, n->mem_val));
-        }
-        if (pfirst || p->bat_val != n->bat_val) {
-            note_err(s, gsp_dock_pc_bat_bar_set_value(s->ui, n->bat_val));
-        }
-        s->page_applied[DOCK_PAGE_PC] = true;
     }
 
     if (n->vis_mask & VIS_PAGE_ASK) {
@@ -1461,6 +1264,15 @@ static void apply_render(struct app_dock_ui *s, const dock_render_t *n)
         }
         if (cfirst || strcmp(p->cc_mic_sub, n->cc_mic_sub) != 0) {
             note_err(s, gsp_dock_cc_mic_sub_set_text(s->ui, n->cc_mic_sub));
+        }
+        if (cfirst || p->cc_conn_col != n->cc_conn_col) {
+            set_col(s, GSP_DOCK_OBJ_KEY_CC_CONN_BTN, n->cc_conn_col);
+        }
+        if (cfirst || p->cc_conn_dot_col != n->cc_conn_dot_col) {
+            set_col(s, GSP_DOCK_OBJ_KEY_CC_CONN_DOT, n->cc_conn_dot_col);
+        }
+        if (cfirst || strcmp(p->cc_conn_sub, n->cc_conn_sub) != 0) {
+            note_err(s, gsp_dock_cc_conn_sub_set_text(s->ui, n->cc_conn_sub));
         }
         if (cfirst || p->cc_scroll_y != n->cc_scroll_y) {
             note_err(s, gsp_dock_cc_content_set_y(s->ui, n->cc_scroll_y));
@@ -1840,6 +1652,10 @@ static void on_gsp_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void
             s->mic_enabled = !s->mic_enabled;
             push_cc_action(s, DOCK_CC_ACT_MIC_TOGGLE, s->mic_enabled ? 1 : 0);
             trigger_haptic(s, 25);
+        } else if (gsp_dock_event_is_cc_conn_cycle(event)) {
+            s->conn_mode = (dock_conn_mode_t)(((int)s->conn_mode + 1) % 3);
+            push_cc_action(s, DOCK_CC_ACT_CONN_MODE, (int32_t)s->conn_mode);
+            trigger_haptic(s, 25);
         } else if (gsp_dock_event_is_cc_bright_val(event)) {
             const uint8_t v = (uint8_t)clamp16((int32_t)event->arg, 10, 100);
             s->cc_brightness = v;
@@ -1910,32 +1726,6 @@ static void on_gsp_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void
         app_dock_ui_pet(s, now_ms);
     } else if (gsp_dock_event_is_led_toggle(event)) {
         app_dock_ui_toggle_led_enabled(s);
-    } else if (gsp_dock_event_is_pomo_toggle(event)) {
-        app_dock_ui_toggle_pomo(s, now_ms);
-    } else if (gsp_dock_event_is_pomo_reset(event)) {
-        s->pomo_running = false;
-        s->pomo_remain_sec = s->pomo_break ? POMO_BREAK_SEC : POMO_FOCUS_SEC;
-        trigger_haptic(s, 30);
-    } else if (gsp_dock_event_is_pomo_mode(event)) {
-        s->pomo_running = false;
-        s->pomo_break = !s->pomo_break;
-        s->pomo_remain_sec = s->pomo_break ? POMO_BREAK_SEC : POMO_FOCUS_SEC;
-        trigger_haptic(s, 25);
-    } else if (gsp_dock_event_is_muyu_tap(event)) {
-        app_dock_ui_tap_muyu(s, now_ms);
-    } else if (gsp_dock_event_is_muyu_auto(event)) {
-        s->muyu_auto = !s->muyu_auto;
-        s->muyu_last_auto_ms = now_ms;
-        trigger_haptic(s, 25);
-    } else if (gsp_dock_event_is_muyu_reset(event)) {
-        s->merit = 0;
-        trigger_haptic(s, 30);
-    } else if (gsp_dock_event_is_pc_demo(event)) {
-        s->pc.cpu_pct = (uint8_t)(18u + (rng_next(s) % 68u));
-        s->pc.mem_pct = (uint8_t)(42u + (rng_next(s) % 44u));
-        s->pc.bat_pct = (uint8_t)(55u + (rng_next(s) % 44u));
-        s->pc.charging = (rng_next(s) & 1u) != 0;
-        trigger_haptic(s, 25);
     } else if (gsp_dock_event_is_ask_draw(event)) {
         app_dock_ui_draw_answer(s, now_ms);
     }
@@ -1956,7 +1746,6 @@ esp_gsp_err_t app_dock_ui_create(esp_gsp_handle_t ui, app_dock_ui_handle_t *out_
     s->active_slot = 0;
     s->ask_index = -1;
     s->rng = 0x51A7F31Bu;
-    s->pomo_remain_sec = POMO_FOCUS_SEC;
     s->pet_frame_dir = 1;
     s->led_enabled = true;
     s->cc_brightness = 70;
@@ -1980,17 +1769,10 @@ esp_gsp_err_t app_dock_ui_create(esp_gsp_handle_t ui, app_dock_ui_handle_t *out_
     s->slots[1].active = true;
     s->slots[1].state = DOCK_AGENT_IDLE;
 
-    copy_str(s->slots[2].name, sizeof(s->slots[2].name), "AGENT 3");
-    copy_str(s->slots[2].bubble, sizeof(s->slots[2].bubble), "休息小憩中…");
-    s->slots[2].active = false;
-    s->slots[2].state = DOCK_AGENT_SLEEP;
-
-    s->pc.cpu_pct = 24;
-    s->pc.mem_pct = 58;
-    s->pc.bat_pct = 86;
-    s->pc.charging = true;
-    copy_str(s->pc.clock_str, sizeof(s->pc.clock_str), "--:--");
-    copy_str(s->pc.host, sizeof(s->pc.host), "等待桥接");
+    copy_str(s->slots[2].name, sizeof(s->slots[2].name), "DSH");
+    copy_str(s->slots[2].bubble, sizeof(s->slots[2].bubble), "DSH 待命中，等待工作指令。");
+    s->slots[2].active = true;
+    s->slots[2].state = DOCK_AGENT_IDLE;
 
     const esp_gsp_err_t ev_err = esp_gsp_on_event(ui, on_gsp_event, s);
     if (ev_err != ESP_GSP_OK) {
@@ -2060,13 +1842,6 @@ esp_gsp_err_t app_dock_ui_get_snapshot(app_dock_ui_handle_t handle, app_dock_sna
         .page = handle->page,
         .active_slot = handle->active_slot,
         .active_state = handle->slots[handle->active_slot].state,
-        .merit = handle->merit,
-        .muyu_auto = handle->muyu_auto,
-        .pomo_running = handle->pomo_running,
-        .pomo_break = handle->pomo_break,
-        .pomo_remain_sec = handle->pomo_remain_sec,
-        .pomo_completed = handle->pomo_completed,
-        .pc_online = handle->pc.online,
         .demo_mode = handle->demo_mode,
         .approval_pending = handle->approval.pending,
         .last_decision = handle->approval.last_decision,
@@ -2090,6 +1865,7 @@ esp_gsp_err_t app_dock_ui_get_snapshot(app_dock_ui_handle_t handle, app_dock_sna
         .auto_brightness = handle->auto_brightness,
         .mic_enabled = handle->mic_enabled,
         .mic_speaking = handle->mic_speaking,
+        .conn_mode = handle->conn_mode,
         .agy_quota_valid = handle->agy_quota_valid,
         .agy_5h_pct = handle->agy_5h_pct,
         .agy_wk_pct = handle->agy_wk_pct,
@@ -2184,7 +1960,7 @@ void app_dock_ui_set_agent(app_dock_ui_handle_t handle, uint8_t slot,
     } else if (state == DOCK_AGENT_DONE) {
         trigger_haptic(handle, 45);
     }
-    (void)now_ms;
+    handle->slot_updated_ms[slot] = (now_ms > 0) ? now_ms : 1u;
 }
 
 void app_dock_ui_set_quota(app_dock_ui_handle_t handle,
@@ -2211,27 +1987,6 @@ void app_dock_ui_set_quota(app_dock_ui_handle_t handle,
         if (wb_sub) {
             copy_str(handle->wb_sub, sizeof(handle->wb_sub), wb_sub);
         }
-    }
-}
-
-void app_dock_ui_set_pc_stats(app_dock_ui_handle_t handle, uint8_t cpu_pct,
-                              uint8_t mem_pct, uint8_t bat_pct, bool charging,
-                              const char *clock_str, const char *host, uint32_t now_ms)
-{
-    if (!handle) {
-        return;
-    }
-    handle->pc.cpu_pct = cpu_pct > 100u ? 100u : cpu_pct;
-    handle->pc.mem_pct = mem_pct > 100u ? 100u : mem_pct;
-    handle->pc.bat_pct = bat_pct > 100u ? 100u : bat_pct;
-    handle->pc.charging = charging;
-    handle->pc.online = true;
-    handle->pc.updated_ms = now_ms > 0 ? now_ms : 1u;
-    if (clock_str && clock_str[0]) {
-        copy_str(handle->pc.clock_str, sizeof(handle->pc.clock_str), clock_str);
-    }
-    if (host && host[0]) {
-        copy_str(handle->pc.host, sizeof(handle->pc.host), host);
     }
 }
 
@@ -2280,26 +2035,6 @@ void app_dock_ui_pet(app_dock_ui_handle_t handle, uint32_t now_ms)
     }
     handle->happy_until_ms = now_ms + HAPPY_BURST_MS;
     trigger_haptic(handle, 55);
-}
-
-void app_dock_ui_tap_muyu(app_dock_ui_handle_t handle, uint32_t now_ms)
-{
-    if (!handle) {
-        return;
-    }
-    handle->merit++;
-    handle->muyu_hit_ms = now_ms > 0 ? now_ms : 1u;
-    trigger_haptic(handle, 35);
-}
-
-void app_dock_ui_toggle_pomo(app_dock_ui_handle_t handle, uint32_t now_ms)
-{
-    if (!handle) {
-        return;
-    }
-    handle->pomo_running = !handle->pomo_running;
-    handle->pomo_last_sec_ms = now_ms;
-    trigger_haptic(handle, 30);
 }
 
 void app_dock_ui_draw_answer(app_dock_ui_handle_t handle, uint32_t now_ms)
@@ -2657,6 +2392,33 @@ const char *app_dock_presence_to_str(dock_presence_phase_t phase)
     case DOCK_PRESENCE_NORMAL:
     default:
         return "normal";
+    }
+}
+
+void app_dock_ui_set_conn_mode(app_dock_ui_handle_t handle, dock_conn_mode_t mode,
+                               bool wifi_connected, const char *wifi_ip)
+{
+    if (!handle) {
+        return;
+    }
+    if (mode > DOCK_CONN_WIFI) {
+        mode = DOCK_CONN_AUTO;
+    }
+    handle->conn_mode = mode;
+    handle->conn_wifi_ok = wifi_connected;
+    copy_str(handle->conn_wifi_ip, sizeof(handle->conn_wifi_ip), wifi_ip ? wifi_ip : "");
+}
+
+const char *app_dock_conn_mode_to_str(dock_conn_mode_t mode)
+{
+    switch (mode) {
+    case DOCK_CONN_USB:
+        return "usb";
+    case DOCK_CONN_WIFI:
+        return "wifi";
+    case DOCK_CONN_AUTO:
+    default:
+        return "auto";
     }
 }
 

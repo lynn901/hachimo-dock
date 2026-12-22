@@ -76,6 +76,7 @@ struct app_audio_rec {
 
     bool ready;
     bool enabled;
+    bool codec_open;
     bool speaking;
     uint8_t level_pct;
     uint32_t next_utt_seq;
@@ -211,8 +212,43 @@ static void audio_rec_task(void *arg)
     float noise_floor = 240.0f;
     ima_state_t ima = {0};
     bool logged_first_rms = false;
+    const esp_codec_dev_sample_info_t fs = {
+        .sample_rate = RAW_SAMPLE_RATE,
+        .bits_per_sample = BSP_AUDIO_DEFAULT_BITS_PER_SAMPLE,
+        .channel = RAW_CHANNELS,
+        .channel_mask = 0,
+    };
 
     while (!rec->stop_req) {
+        bool enabled_now = true;
+        if (xSemaphoreTake(rec->lock, pdMS_TO_TICKS(5)) == pdTRUE) {
+            enabled_now = rec->enabled;
+            if (!enabled_now) {
+                rec->level_pct = 0u;
+            }
+            xSemaphoreGive(rec->lock);
+        }
+
+        if (!enabled_now && !in_speech) {
+            preroll_head = 0;
+            preroll_fill = 0;
+            if (rec->codec_open && rec->mic) {
+                (void)esp_codec_dev_close(rec->mic);
+                rec->codec_open = false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(250));
+            continue;
+        }
+
+        if (enabled_now && !rec->codec_open) {
+            if (!rec->mic || esp_codec_dev_open(rec->mic, (esp_codec_dev_sample_info_t *)&fs) != ESP_CODEC_DEV_OK) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+                continue;
+            }
+            (void)esp_codec_dev_set_in_gain(rec->mic, 30.0f);
+            rec->codec_open = true;
+        }
+
         const int r = esp_codec_dev_read(rec->mic, rec->raw_io_buf, RAW_CHUNK_BYTES);
         if (r != ESP_CODEC_DEV_OK) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -241,7 +277,6 @@ static void audio_rec_task(void *arg)
             lvl = 100;
         }
 
-        bool enabled_now = true;
         if (xSemaphoreTake(rec->lock, pdMS_TO_TICKS(5)) == pdTRUE) {
             enabled_now = rec->enabled;
             rec->level_pct = enabled_now ? (uint8_t)lvl : 0u;
@@ -396,18 +431,23 @@ esp_err_t app_audio_rec_start(bool initial_enabled, app_audio_rec_handle_t *out_
         return ESP_ERR_NOT_FOUND;
     }
 
-    esp_codec_dev_sample_info_t fs = {
-        .sample_rate = RAW_SAMPLE_RATE,
-        .bits_per_sample = BSP_AUDIO_DEFAULT_BITS_PER_SAMPLE,
-        .channel = RAW_CHANNELS,
-        .channel_mask = 0,
-    };
-    if (esp_codec_dev_open(rec->mic, &fs) != ESP_CODEC_DEV_OK) {
-        ESP_LOGW(TAG, "ES8311 microphone open failed");
-        app_audio_rec_stop(&rec);
-        return ESP_FAIL;
+    if (initial_enabled) {
+        esp_codec_dev_sample_info_t fs = {
+            .sample_rate = RAW_SAMPLE_RATE,
+            .bits_per_sample = BSP_AUDIO_DEFAULT_BITS_PER_SAMPLE,
+            .channel = RAW_CHANNELS,
+            .channel_mask = 0,
+        };
+        if (esp_codec_dev_open(rec->mic, &fs) != ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "ES8311 microphone open failed");
+            app_audio_rec_stop(&rec);
+            return ESP_FAIL;
+        }
+        (void)esp_codec_dev_set_in_gain(rec->mic, 30.0f);
+        rec->codec_open = true;
+    } else {
+        rec->codec_open = false;
     }
-    (void)esp_codec_dev_set_in_gain(rec->mic, 30.0f);
     rec->ready = true;
 
     if (xTaskCreateWithCaps(audio_rec_task, "audio_rec", 4096, rec, 4, &rec->task,
@@ -435,7 +475,10 @@ void app_audio_rec_stop(app_audio_rec_handle_t *handle)
         rec->task = NULL;
     }
     if (rec->mic) {
-        (void)esp_codec_dev_close(rec->mic);
+        if (rec->codec_open) {
+            (void)esp_codec_dev_close(rec->mic);
+            rec->codec_open = false;
+        }
         rec->mic = NULL;
     }
     for (size_t i = 0; i < QUEUE_SLOTS; ++i) {

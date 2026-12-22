@@ -62,6 +62,7 @@ struct app_connectivity {
 
     bool wifi_inited;
     bool wifi_started;
+    bool sleep_mode;
     esp_netif_t *wifi_netif;
     esp_event_handler_instance_t wifi_ev_inst;
     esp_event_handler_instance_t ip_ev_inst;
@@ -247,12 +248,16 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                 (strcmp(c->st.wifi_items[i].ssid, c->st.wifi_ssid) == 0);
         }
         if (ev) {
+            snprintf(c->st.wifi_ip, sizeof(c->st.wifi_ip), IPSTR, IP2STR(&ev->ip_info.ip));
             snprintf(c->st.wifi_status, sizeof(c->st.wifi_status), "已连接 " IPSTR,
                      IP2STR(&ev->ip_info.ip));
         } else {
+            c->st.wifi_ip[0] = '\0';
             copy_str(c->st.wifi_status, sizeof(c->st.wifi_status), "已连接");
         }
+        const bool sleeping = c->sleep_mode;
         xSemaphoreGive(c->lock);
+        (void)esp_wifi_set_ps(sleeping ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
     }
 }
 
@@ -334,6 +339,10 @@ static void exec_wifi_enable(struct app_connectivity *c, bool auto_connect)
     if (!c->wifi_started) {
         if (esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK && esp_wifi_start() == ESP_OK) {
             c->wifi_started = true;
+            xSemaphoreTake(c->lock, portMAX_DELAY);
+            const bool sleeping = c->sleep_mode;
+            xSemaphoreGive(c->lock);
+            (void)esp_wifi_set_ps(sleeping ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
         }
     }
     xSemaphoreTake(c->lock, portMAX_DELAY);
@@ -981,6 +990,21 @@ void app_connectivity_set_wifi_enabled(app_connectivity_handle_t handle, bool en
 {
     const conn_cmd_t cmd = {.type = enabled ? CMD_WIFI_ENABLE : CMD_WIFI_DISABLE};
     post_cmd(handle, &cmd);
+}
+
+void app_connectivity_set_sleep_mode(app_connectivity_handle_t handle, bool sleeping)
+{
+    if (!handle) {
+        return;
+    }
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    const bool changed = (handle->sleep_mode != sleeping);
+    handle->sleep_mode = sleeping;
+    const bool started = handle->wifi_started;
+    xSemaphoreGive(handle->lock);
+    if (changed && started) {
+        (void)esp_wifi_set_ps(sleeping ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+    }
 }
 
 void app_connectivity_wifi_scan(app_connectivity_handle_t handle)

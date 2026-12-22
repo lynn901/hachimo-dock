@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
 #include "esp_iris.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -14,7 +16,7 @@
 
 static const char *TAG = "app_rpc";
 
-#define RPC_MAX_PAYLOAD 1280u
+#define RPC_MAX_PAYLOAD 1536u
 
 struct app_rpc {
     app_rpc_cmd_cb_t cmd_cb;
@@ -25,6 +27,7 @@ struct app_rpc {
     SemaphoreHandle_t lock;
     app_dock_snapshot_t snapshot;
     app_rpc_hw_status_t hw_status;
+    httpd_handle_t httpd;
 };
 
 static const char *skip_ws(const char *p)
@@ -252,13 +255,13 @@ static void json_escape(char *dst, size_t cap, const char *src)
     dst[di] = '\0';
 }
 
-static bool copy_payload(const esp_iris_rpc_request_t *req, char *buf, size_t cap)
+static bool copy_payload_bytes(const uint8_t *payload, size_t payload_size, char *buf, size_t cap)
 {
-    if (!req || !req->payload || req->payload_size == 0 || req->payload_size >= cap) {
+    if (!payload || payload_size == 0 || payload_size >= cap) {
         return false;
     }
-    memcpy(buf, req->payload, req->payload_size);
-    buf[req->payload_size] = '\0';
+    memcpy(buf, payload, payload_size);
+    buf[payload_size] = '\0';
     return skip_ws(buf)[0] == '{';
 }
 
@@ -277,12 +280,12 @@ static esp_err_t write_reply(uint8_t *response, size_t cap, size_t *out_size,
     return ESP_OK;
 }
 
-static esp_err_t handle_set_agent(const esp_iris_rpc_request_t *req, uint8_t *resp,
-                                  size_t cap, size_t *out_size, void *ctx)
+static esp_err_t dispatch_set_agent(struct app_rpc *rpc, const uint8_t *payload,
+                                    size_t payload_size, uint8_t *resp,
+                                    size_t cap, size_t *out_size)
 {
-    struct app_rpc *rpc = ctx;
     char buf[RPC_MAX_PAYLOAD];
-    if (!copy_payload(req, buf, sizeof(buf))) {
+    if (!copy_payload_bytes(payload, payload_size, buf, sizeof(buf))) {
         return write_reply(resp, cap, out_size, "{\"ok\":false,\"err\":\"bad_json\"}");
     }
 
@@ -306,39 +309,22 @@ static esp_err_t handle_set_agent(const esp_iris_rpc_request_t *req, uint8_t *re
                        accepted ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"queue_full\"}");
 }
 
-static esp_err_t handle_set_pc_stats(const esp_iris_rpc_request_t *req, uint8_t *resp,
-                                     size_t cap, size_t *out_size, void *ctx)
+static esp_err_t dispatch_set_pc_stats(struct app_rpc *rpc, const uint8_t *payload,
+                                       size_t payload_size, uint8_t *resp,
+                                       size_t cap, size_t *out_size)
 {
-    struct app_rpc *rpc = ctx;
-    char buf[RPC_MAX_PAYLOAD];
-    if (!copy_payload(req, buf, sizeof(buf))) {
-        return write_reply(resp, cap, out_size, "{\"ok\":false,\"err\":\"bad_json\"}");
-    }
-
-    int32_t cpu = 0, mem = 0, bat = 100;
-    (void)json_get_int(buf, "cpu", &cpu);
-    (void)json_get_int(buf, "mem", &mem);
-    (void)json_get_int(buf, "bat", &bat);
-
-    app_rpc_cmd_t cmd = {.type = APP_RPC_CMD_SET_PC_STATS};
-    cmd.u.pc.cpu_pct = (uint8_t)(cpu < 0 ? 0 : (cpu > 100 ? 100 : cpu));
-    cmd.u.pc.mem_pct = (uint8_t)(mem < 0 ? 0 : (mem > 100 ? 100 : mem));
-    cmd.u.pc.bat_pct = (uint8_t)(bat < 0 ? 0 : (bat > 100 ? 100 : bat));
-    cmd.u.pc.charging = json_get_bool(buf, "chg", false);
-    (void)json_get_str(buf, "clock", cmd.u.pc.clock_str, sizeof(cmd.u.pc.clock_str));
-    (void)json_get_str(buf, "host", cmd.u.pc.host, sizeof(cmd.u.pc.host));
-
-    const bool accepted = rpc && rpc->cmd_cb && rpc->cmd_cb(&cmd, rpc->user_ctx);
-    return write_reply(resp, cap, out_size,
-                       accepted ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"queue_full\"}");
+    (void)rpc;
+    (void)payload;
+    (void)payload_size;
+    return write_reply(resp, cap, out_size, "{\"ok\":false,\"err\":\"pc_stats_removed\"}");
 }
 
-static esp_err_t handle_approval_req(const esp_iris_rpc_request_t *req, uint8_t *resp,
-                                     size_t cap, size_t *out_size, void *ctx)
+static esp_err_t dispatch_approval_req(struct app_rpc *rpc, const uint8_t *payload,
+                                       size_t payload_size, uint8_t *resp,
+                                       size_t cap, size_t *out_size)
 {
-    struct app_rpc *rpc = ctx;
     char buf[RPC_MAX_PAYLOAD];
-    if (!copy_payload(req, buf, sizeof(buf))) {
+    if (!copy_payload_bytes(payload, payload_size, buf, sizeof(buf))) {
         return write_reply(resp, cap, out_size, "{\"ok\":false,\"err\":\"bad_json\"}");
     }
 
@@ -359,11 +345,9 @@ static esp_err_t handle_approval_req(const esp_iris_rpc_request_t *req, uint8_t 
                        accepted ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"queue_full\"}");
 }
 
-static esp_err_t handle_poll_state(const esp_iris_rpc_request_t *req, uint8_t *resp,
-                                   size_t cap, size_t *out_size, void *ctx)
+static esp_err_t dispatch_poll_state(struct app_rpc *rpc, uint8_t *resp,
+                                     size_t cap, size_t *out_size)
 {
-    (void)req;
-    struct app_rpc *rpc = ctx;
     if (!rpc) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -382,12 +366,12 @@ static esp_err_t handle_poll_state(const esp_iris_rpc_request_t *req, uint8_t *r
     json_escape(last_id_esc, sizeof(last_id_esc), snap.last_decided_id);
     json_escape(wb_val_esc, sizeof(wb_val_esc), snap.wb_val);
 
-    char out[RPC_MAX_PAYLOAD];
+    if (!resp || !out_size || cap == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
     const int n = snprintf(
-        out, sizeof(out),
+        (char *)resp, cap,
         "{\"ok\":true,\"page\":%u,\"slot\":%u,\"state\":\"%s\","
-        "\"merit\":%lu,\"muyu_auto\":%s,\"pomo_running\":%s,\"pomo_break\":%s,"
-        "\"pomo_remain_sec\":%u,\"pomo_completed\":%u,\"pc_online\":%s,"
         "\"demo\":%s,\"interact\":%s,\"pir\":%s,\"led_en\":%s,\"approval_pending\":%s,"
         "\"approval_id\":\"%s\",\"last_decided_id\":\"%s\",\"decision\":\"%s\","
         "\"frames\":%lu,\"rotation\":%u,\"auto_rotate\":%s,\"imu_ready\":%s,"
@@ -399,15 +383,13 @@ static esp_err_t handle_poll_state(const esp_iris_rpc_request_t *req, uint8_t *r
         "\"cc_open\":%s,\"cc_sub\":%u,\"bright\":%u,\"vol\":%u,"
         "\"rot_locked\":%s,\"haptic_en\":%s,\"auto_bright\":%s,"
         "\"light_ready\":%s,\"light_lvl\":%u,"
-        "\"wifi_en\":%s,\"wifi_conn\":%s,\"bt_en\":%s,\"bt_conn\":%s,"
+        "\"wifi_en\":%s,\"wifi_conn\":%s,\"wifi_ip\":\"%s\",\"bt_en\":%s,\"bt_conn\":%s,"
+        "\"conn_mode\":\"%s\",\"http_port\":%u,"
         "\"agy_ok\":%s,\"agy_5h\":%u,\"agy_wk\":%u,\"wb_ok\":%s,\"wb_val\":\"%s\","
         "\"mic_ready\":%s,\"mic_en\":%s,\"mic_rec\":%s,\"mic_q\":%u,\"mic_lvl\":%u,"
         "\"presence\":\"%s\",\"sleeping\":%s,\"auto_sleep\":%s,\"pet_fullscreen\":%s,\"pet_frame\":%u}",
         (unsigned)snap.page, (unsigned)snap.active_slot,
-        app_dock_state_to_str(snap.active_state), (unsigned long)snap.merit,
-        snap.muyu_auto ? "true" : "false", snap.pomo_running ? "true" : "false",
-        snap.pomo_break ? "true" : "false", (unsigned)snap.pomo_remain_sec,
-        (unsigned)snap.pomo_completed, snap.pc_online ? "true" : "false",
+        app_dock_state_to_str(snap.active_state),
         snap.demo_mode ? "true" : "false", hw.interact_present ? "true" : "false",
         hw.pir_motion ? "true" : "false", snap.led_enabled ? "true" : "false",
         snap.approval_pending ? "true" : "false", appr_id_esc, last_id_esc,
@@ -431,7 +413,9 @@ static esp_err_t handle_poll_state(const esp_iris_rpc_request_t *req, uint8_t *r
         hw.light_ready ? "true" : "false",
         (unsigned)hw.light_level,
         snap.wifi_enabled ? "true" : "false", hw.wifi_connected ? "true" : "false",
+        hw.wifi_ip ? hw.wifi_ip : "",
         snap.bt_enabled ? "true" : "false", hw.bt_connected ? "true" : "false",
+        app_dock_conn_mode_to_str(snap.conn_mode), (unsigned)APP_RPC_HTTP_PORT,
         snap.agy_quota_valid ? "true" : "false", (unsigned)snap.agy_5h_pct, (unsigned)snap.agy_wk_pct,
         snap.wb_quota_valid ? "true" : "false", wb_val_esc,
         hw.mic_ready ? "true" : "false", hw.mic_enabled ? "true" : "false",
@@ -439,18 +423,22 @@ static esp_err_t handle_poll_state(const esp_iris_rpc_request_t *req, uint8_t *r
         app_dock_presence_to_str(hw.presence_phase),
         hw.screen_sleeping ? "true" : "false", hw.auto_sleep ? "true" : "false",
         snap.pet_fullscreen ? "true" : "false", (unsigned)snap.pet_frame_idx);
-    if (n <= 0 || (size_t)n >= sizeof(out)) {
+    if (n <= 0 || (size_t)n >= cap) {
         return ESP_ERR_NO_MEM;
     }
-    return write_reply(resp, cap, out_size, out);
+    *out_size = (size_t)n;
+    return ESP_OK;
 }
 
-static esp_err_t handle_control(const esp_iris_rpc_request_t *req, uint8_t *resp,
-                                size_t cap, size_t *out_size, void *ctx)
+static esp_err_t dispatch_control(struct app_rpc *rpc, const uint8_t *payload,
+                                  size_t payload_size, uint8_t *resp,
+                                  size_t cap, size_t *out_size, bool *out_is_audio_pull)
 {
-    struct app_rpc *rpc = ctx;
+    if (out_is_audio_pull) {
+        *out_is_audio_pull = false;
+    }
     char buf[512];
-    if (!copy_payload(req, buf, sizeof(buf))) {
+    if (!copy_payload_bytes(payload, payload_size, buf, sizeof(buf))) {
         return write_reply(resp, cap, out_size, "{\"ok\":false,\"err\":\"bad_json\"}");
     }
 
@@ -460,6 +448,9 @@ static esp_err_t handle_control(const esp_iris_rpc_request_t *req, uint8_t *resp
     (void)json_get_str(buf, "action", action, sizeof(action));
 
     if (strcmp(action, "audio_pull") == 0) {
+        if (out_is_audio_pull) {
+            *out_is_audio_pull = true;
+        }
         int32_t req_id = 0;
         int32_t offset = 0;
         (void)json_get_int(buf, "id", &req_id);
@@ -508,6 +499,157 @@ static esp_err_t handle_control(const esp_iris_rpc_request_t *req, uint8_t *resp
     const bool accepted = rpc && rpc->cmd_cb && rpc->cmd_cb(&cmd, rpc->user_ctx);
     return write_reply(resp, cap, out_size,
                        accepted ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"queue_full\"}");
+}
+
+static esp_err_t dispatch_method(struct app_rpc *rpc, uint16_t method,
+                                 const uint8_t *payload, size_t payload_size,
+                                 uint8_t *resp, size_t cap, size_t *out_size,
+                                 bool *out_is_audio_pull)
+{
+    if (out_is_audio_pull) {
+        *out_is_audio_pull = false;
+    }
+    switch (method) {
+    case APP_RPC_METHOD_SET_AGENT:
+        return dispatch_set_agent(rpc, payload, payload_size, resp, cap, out_size);
+    case APP_RPC_METHOD_SET_PC_STATS:
+        return dispatch_set_pc_stats(rpc, payload, payload_size, resp, cap, out_size);
+    case APP_RPC_METHOD_APPROVAL_REQ:
+        return dispatch_approval_req(rpc, payload, payload_size, resp, cap, out_size);
+    case APP_RPC_METHOD_POLL_STATE:
+        return dispatch_poll_state(rpc, resp, cap, out_size);
+    case APP_RPC_METHOD_CONTROL:
+        return dispatch_control(rpc, payload, payload_size, resp, cap, out_size, out_is_audio_pull);
+    default:
+        return write_reply(resp, cap, out_size, "{\"ok\":false,\"err\":\"unknown_method\"}");
+    }
+}
+
+static esp_err_t handle_set_agent(const esp_iris_rpc_request_t *req, uint8_t *resp,
+                                  size_t cap, size_t *out_size, void *ctx)
+{
+    return dispatch_set_agent((struct app_rpc *)ctx, req ? req->payload : NULL,
+                              req ? req->payload_size : 0u, resp, cap, out_size);
+}
+
+static esp_err_t handle_set_pc_stats(const esp_iris_rpc_request_t *req, uint8_t *resp,
+                                     size_t cap, size_t *out_size, void *ctx)
+{
+    return dispatch_set_pc_stats((struct app_rpc *)ctx, req ? req->payload : NULL,
+                                 req ? req->payload_size : 0u, resp, cap, out_size);
+}
+
+static esp_err_t handle_approval_req(const esp_iris_rpc_request_t *req, uint8_t *resp,
+                                     size_t cap, size_t *out_size, void *ctx)
+{
+    return dispatch_approval_req((struct app_rpc *)ctx, req ? req->payload : NULL,
+                                 req ? req->payload_size : 0u, resp, cap, out_size);
+}
+
+static esp_err_t handle_poll_state(const esp_iris_rpc_request_t *req, uint8_t *resp,
+                                   size_t cap, size_t *out_size, void *ctx)
+{
+    (void)req;
+    return dispatch_poll_state((struct app_rpc *)ctx, resp, cap, out_size);
+}
+
+static esp_err_t handle_control(const esp_iris_rpc_request_t *req, uint8_t *resp,
+                                size_t cap, size_t *out_size, void *ctx)
+{
+    return dispatch_control((struct app_rpc *)ctx, req ? req->payload : NULL,
+                            req ? req->payload_size : 0u, resp, cap, out_size, NULL);
+}
+
+static esp_err_t http_get_state_handler(httpd_req_t *req)
+{
+    struct app_rpc *rpc = (struct app_rpc *)req->user_ctx;
+    uint8_t *resp = heap_caps_malloc(RPC_MAX_PAYLOAD, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) {
+        resp = malloc(RPC_MAX_PAYLOAD);
+    }
+    if (!resp) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no_mem");
+    }
+    size_t out_len = 0;
+    const esp_err_t err = dispatch_poll_state(rpc, resp, RPC_MAX_PAYLOAD, &out_len);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t send_err = ESP_OK;
+    if (err == ESP_OK) {
+        send_err = httpd_resp_send(req, (const char *)resp, (ssize_t)out_len);
+    } else {
+        send_err = httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "poll_failed");
+    }
+    free(resp);
+    return send_err;
+}
+
+static esp_err_t http_post_rpc_handler(httpd_req_t *req)
+{
+    struct app_rpc *rpc = (struct app_rpc *)req->user_ctx;
+    const char *uri = req->uri;
+    const int method = (strncmp(uri, "/rpc/", 5) == 0) ? atoi(uri + 5) : 0;
+    if (method < 1 || method > 5) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"bad_method\"}");
+    }
+
+    uint8_t *req_buf = heap_caps_malloc(RPC_MAX_PAYLOAD, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!req_buf) {
+        req_buf = malloc(RPC_MAX_PAYLOAD);
+    }
+    if (!req_buf) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no_mem");
+    }
+    size_t total = 0;
+    if (req->content_len > 0) {
+        if ((size_t)req->content_len >= RPC_MAX_PAYLOAD) {
+            free(req_buf);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_status(req, "413 Payload Too Large");
+            return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"payload_too_large\"}");
+        }
+        while (total < (size_t)req->content_len) {
+            const int r = httpd_req_recv(req, (char *)req_buf + total,
+                                         (size_t)req->content_len - total);
+            if (r <= 0) {
+                if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+                    continue;
+                }
+                free(req_buf);
+                return ESP_FAIL;
+            }
+            total += (size_t)r;
+        }
+    } else {
+        req_buf[0] = '{';
+        req_buf[1] = '}';
+        total = 2;
+    }
+
+    const size_t resp_cap = 2048u;
+    uint8_t *resp = heap_caps_malloc(resp_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) {
+        resp = malloc(resp_cap);
+    }
+    if (!resp) {
+        free(req_buf);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no_mem");
+    }
+
+    size_t out_len = 0;
+    bool is_audio_pull = false;
+    const esp_err_t err = dispatch_method(rpc, (uint16_t)method, req_buf, total,
+                                          resp, resp_cap, &out_len, &is_audio_pull);
+    free(req_buf);
+    if (err != ESP_OK) {
+        free(resp);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "dispatch_failed");
+    }
+    httpd_resp_set_type(req, is_audio_pull ? "application/octet-stream" : "application/json");
+    const esp_err_t send_err = httpd_resp_send(req, (const char *)resp, (ssize_t)out_len);
+    free(resp);
+    return send_err;
 }
 
 esp_err_t app_rpc_start(app_rpc_cmd_cb_t cmd_cb, void *user_ctx,
@@ -563,6 +705,7 @@ void app_rpc_stop(app_rpc_handle_t *handle)
         return;
     }
     struct app_rpc *rpc = *handle;
+    app_rpc_http_stop(rpc);
     for (uint16_t m = 1; m <= 5; ++m) {
         (void)esp_iris_rpc_unregister(APP_RPC_SERVICE_ID, m);
     }
@@ -571,6 +714,67 @@ void app_rpc_stop(app_rpc_handle_t *handle)
     }
     free(rpc);
     *handle = NULL;
+}
+
+esp_err_t app_rpc_http_start(app_rpc_handle_t handle)
+{
+    if (!handle) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (handle->httpd) {
+        return ESP_OK;
+    }
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = APP_RPC_HTTP_PORT;
+    cfg.ctrl_port = 32769;
+    cfg.max_open_sockets = 4;
+    cfg.max_uri_handlers = 4;
+    cfg.stack_size = 8192;
+    cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    cfg.recv_wait_timeout = 3;
+    cfg.send_wait_timeout = 3;
+    cfg.lru_purge_enable = true;
+    cfg.uri_match_fn = httpd_uri_match_wildcard;
+
+    httpd_handle_t server = NULL;
+    const esp_err_t err = httpd_start(&server, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "http rpc start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    const httpd_uri_t state_uri = {
+        .uri = "/state",
+        .method = HTTP_GET,
+        .handler = http_get_state_handler,
+        .user_ctx = handle,
+    };
+    const httpd_uri_t rpc_uri = {
+        .uri = "/rpc/*",
+        .method = HTTP_POST,
+        .handler = http_post_rpc_handler,
+        .user_ctx = handle,
+    };
+    (void)httpd_register_uri_handler(server, &state_uri);
+    (void)httpd_register_uri_handler(server, &rpc_uri);
+    handle->httpd = server;
+    ESP_LOGI(TAG, "Wi-Fi HTTP RPC listening on port %u", (unsigned)APP_RPC_HTTP_PORT);
+    return ESP_OK;
+}
+
+void app_rpc_http_stop(app_rpc_handle_t handle)
+{
+    if (!handle || !handle->httpd) {
+        return;
+    }
+    httpd_handle_t server = handle->httpd;
+    handle->httpd = NULL;
+    (void)httpd_stop(server);
+    ESP_LOGI(TAG, "Wi-Fi HTTP RPC stopped");
+}
+
+bool app_rpc_http_running(app_rpc_handle_t handle)
+{
+    return handle && handle->httpd != NULL;
 }
 
 void app_rpc_publish_snapshot(app_rpc_handle_t handle, const app_dock_snapshot_t *snapshot,

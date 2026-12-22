@@ -33,8 +33,9 @@ namespace {
 constexpr const char *TAG = "app_vision";
 constexpr uint16_t SC101IOT_PID = 0xDA4AU;
 constexpr size_t FRAME_ALIGNMENT = 128;
-constexpr uint32_t DETECT_PERIOD_AWAKE_MS = 180;
-constexpr uint32_t DETECT_PERIOD_SLEEP_MS = 250;
+constexpr uint32_t DETECT_PERIOD_AWAKE_MS = 350;
+constexpr uint32_t DETECT_PERIOD_SLEEP_MS = 1000;
+constexpr uint32_t SUSPEND_POLL_MS = 400;
 constexpr uint32_t CAMERA_RETRY_MS = 2000;
 constexpr uint32_t FRAME_TIMEOUT_MS = 1200;
 constexpr int MAX_FRAME_FAILURES = 25; /* ~12 s before rebuilding the pipeline */
@@ -67,6 +68,7 @@ struct app_vision {
     std::atomic<bool> stop;
     std::atomic<bool> camera_ready;
     std::atomic<bool> sleep_mode;
+    std::atomic<bool> suspended;
     std::atomic<uint16_t> display_rotation_deg;
     app_vision_result_t latest;
     bool has_result;
@@ -365,7 +367,34 @@ void vision_task(void *argument)
     bool horiz_alt = false;
     int horiz_miss_count = 0;
 
+    bool stream_active = false;
+    bool pwdn_pulled = false;
+
     while (!handle->stop.load()) {
+        if (handle->suspended.load()) {
+            if (pipe.camera != nullptr || stream_active) {
+                close_capture(&pipe);
+                stream_active = false;
+                handle->camera_ready.store(false);
+                if (xSemaphoreTake(handle->lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+                    handle->latest = {};
+                    xSemaphoreGive(handle->lock);
+                }
+                ESP_LOGI(TAG, "camera closed and suspended for power saving");
+            }
+            if (!pwdn_pulled) {
+                gpio_config_t io_conf = {};
+                io_conf.mode = GPIO_MODE_OUTPUT;
+                io_conf.pin_bit_mask = (1ULL << GPIO_NUM_48);
+                (void)gpio_config(&io_conf);
+                (void)gpio_set_level(GPIO_NUM_48, 0);
+                pwdn_pulled = true;
+            }
+            vTaskDelay(pdMS_TO_TICKS(SUSPEND_POLL_MS));
+            continue;
+        }
+        pwdn_pulled = false;
+
         if (pipe.camera == nullptr) {
             if (!open_capture(&pipe)) {
                 handle->camera_ready.store(false);
@@ -385,9 +414,22 @@ void vision_task(void *argument)
                     continue;
                 }
             }
+            stream_active = true;
             handle->camera_ready.store(true);
             ESP_LOGI(TAG, "face detection active, PSRAM free %u",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        }
+        if (!stream_active) {
+            if (mosaico_camera_start_stream(pipe.camera) != ESP_OK) {
+                ESP_LOGW(TAG, "camera stream resume failed; reopening capture");
+                close_capture(&pipe);
+                handle->camera_ready.store(false);
+                vTaskDelay(pdMS_TO_TICKS(CAMERA_RETRY_MS));
+                continue;
+            }
+            stream_active = true;
+            failures = 0;
+            ESP_LOGI(TAG, "camera stream resumed");
         }
 
         mosaico_camera_frame_t frame = {};
@@ -462,7 +504,7 @@ void vision_task(void *argument)
 
 }  // namespace
 
-esp_err_t app_vision_start(app_vision_handle_t *out)
+esp_err_t app_vision_start_ex(bool start_suspended, app_vision_handle_t *out)
 {
     if (out == nullptr) {
         return ESP_ERR_INVALID_ARG;
@@ -477,6 +519,7 @@ esp_err_t app_vision_start(app_vision_handle_t *out)
     handle->stop.store(false);
     handle->camera_ready.store(false);
     handle->sleep_mode.store(false);
+    handle->suspended.store(start_suspended);
     handle->display_rotation_deg.store(0);
     handle->latest = {};
     handle->has_result = false;
@@ -492,6 +535,11 @@ esp_err_t app_vision_start(app_vision_handle_t *out)
     }
     *out = handle;
     return ESP_OK;
+}
+
+esp_err_t app_vision_start(app_vision_handle_t *out)
+{
+    return app_vision_start_ex(false, out);
 }
 
 bool app_vision_peek(app_vision_handle_t handle, app_vision_result_t *out)
@@ -546,6 +594,14 @@ void app_vision_set_sleep_mode(app_vision_handle_t handle, bool sleeping)
         return;
     }
     handle->sleep_mode.store(sleeping);
+}
+
+void app_vision_set_suspended(app_vision_handle_t handle, bool suspended)
+{
+    if (handle == nullptr) {
+        return;
+    }
+    handle->suspended.store(suspended);
 }
 
 void app_vision_stop(app_vision_handle_t *handle)

@@ -14,13 +14,15 @@
 
 static const char *TAG = "app_hw";
 
-#define INTERACT_POLL_MS 45u
+#define INTERACT_POLL_MS 80u
+#define INTERACT_POLL_SLEEP_MS 250u
 #define LED_REFRESH_MS 66u
 #define HAPTIC_MAX_MS 400u
 #define MOTION_COOLDOWN_MS 1500u
-#define IMU_POLL_MS 100u
+#define IMU_POLL_MS 150u
 #define ROTATE_HOLD_MS 450u
-#define BATTERY_POLL_MS 1000u
+#define BATTERY_POLL_MS 2000u
+#define BATTERY_POLL_SLEEP_MS 5000u
 
 /* Adjust IMU_MOUNT_ROTATION_DEG (0/90/180/270) if PCB mounting rotates BMI270 X/Y
  * relative to the upright CO5300 screen (+sx right, +sy up, +sz out of screen). */
@@ -64,6 +66,8 @@ struct app_hardware {
 
     esp_codec_dev_handle_t speaker;
     uint8_t volume_pct;
+    bool sleep_mode;
+    bool led_off_applied;
 };
 
 static void emit(struct app_hardware *hw, app_hardware_event_type_t ev)
@@ -205,7 +209,8 @@ static void poll_battery(struct app_hardware *hw, uint32_t now_ms)
     if (!hw || !hw->battery_ready) {
         return;
     }
-    if (hw->battery_valid && (now_ms - hw->last_battery_poll_ms) < BATTERY_POLL_MS) {
+    const uint32_t bat_period = hw->sleep_mode ? BATTERY_POLL_SLEEP_MS : BATTERY_POLL_MS;
+    if (hw->battery_valid && (now_ms - hw->last_battery_poll_ms) < bat_period) {
         return;
     }
     hw->last_battery_poll_ms = now_ms;
@@ -380,9 +385,13 @@ void app_hardware_tick(app_hardware_handle_t handle, uint32_t now_ms)
         (void)bsp_motor_set(false);
         handle->motor_on = false;
     }
-    poll_imu_orientation(handle, now_ms);
+    if (!handle->sleep_mode) {
+        poll_imu_orientation(handle, now_ms);
+    }
     poll_battery(handle, now_ms);
-    if (!handle->interact || (now_ms - handle->last_input_poll_ms) < INTERACT_POLL_MS) {
+    const uint32_t interact_period =
+        handle->sleep_mode ? INTERACT_POLL_SLEEP_MS : INTERACT_POLL_MS;
+    if (!handle->interact || (now_ms - handle->last_input_poll_ms) < interact_period) {
         return;
     }
     handle->last_input_poll_ms = now_ms;
@@ -409,6 +418,14 @@ void app_hardware_tick(app_hardware_handle_t handle, uint32_t now_ms)
     handle->light_raw = inputs.light_raw;
 }
 
+void app_hardware_set_sleep_mode(app_hardware_handle_t handle, bool sleeping)
+{
+    if (!handle) {
+        return;
+    }
+    handle->sleep_mode = sleeping;
+}
+
 void app_hardware_haptic(app_hardware_handle_t handle, uint16_t duration_ms, uint32_t now_ms)
 {
     if (!handle || !handle->motor_ready || !handle->haptic_enabled || duration_ms == 0) {
@@ -423,7 +440,13 @@ void app_hardware_haptic(app_hardware_handle_t handle, uint16_t duration_ms, uin
 void app_hardware_set_led(app_hardware_handle_t handle, uint8_t r, uint8_t g, uint8_t b,
                           app_hw_led_mode_t mode, uint32_t now_ms)
 {
-    if (!handle || !handle->interact || (now_ms - handle->last_led_ms) < LED_REFRESH_MS) {
+    if (!handle || !handle->interact) {
+        return;
+    }
+    if (mode == APP_HW_LED_OFF && handle->led_off_applied) {
+        return;
+    }
+    if ((now_ms - handle->last_led_ms) < LED_REFRESH_MS) {
         return;
     }
     handle->last_led_ms = now_ms;
@@ -433,8 +456,10 @@ void app_hardware_set_led(app_hardware_handle_t handle, uint8_t r, uint8_t g, ui
 
     switch (mode) {
     case APP_HW_LED_OFF:
+        handle->led_off_applied = true;
         break;
     case APP_HW_LED_BREATHE: {
+        handle->led_off_applied = false;
         const float k = 0.25f + 0.75f * (0.5f + 0.5f * sinf(t * 2.2f));
         for (size_t i = 0; i < MOSAICO_INTERACT_LED_COUNT; ++i) {
             frame[i] = (mosaico_interact_rgb_t){scale_u8(r, k), scale_u8(g, k), scale_u8(b, k)};
@@ -442,6 +467,7 @@ void app_hardware_set_led(app_hardware_handle_t handle, uint8_t r, uint8_t g, ui
         break;
     }
     case APP_HW_LED_PULSE: {
+        handle->led_off_applied = false;
         const float k = 0.15f + 0.85f * (0.5f + 0.5f * sinf(t * 6.5f));
         for (size_t i = 0; i < MOSAICO_INTERACT_LED_COUNT; ++i) {
             frame[i] = (mosaico_interact_rgb_t){scale_u8(r, k), scale_u8(g, k), scale_u8(b, k)};
@@ -449,6 +475,7 @@ void app_hardware_set_led(app_hardware_handle_t handle, uint8_t r, uint8_t g, ui
         break;
     }
     case APP_HW_LED_CHASE: {
+        handle->led_off_applied = false;
         const uint32_t head = (now_ms / 110u) % MOSAICO_INTERACT_LED_COUNT;
         for (size_t i = 0; i < MOSAICO_INTERACT_LED_COUNT; ++i) {
             const uint32_t dist = (uint32_t)((i + MOSAICO_INTERACT_LED_COUNT - head) %
@@ -460,6 +487,7 @@ void app_hardware_set_led(app_hardware_handle_t handle, uint8_t r, uint8_t g, ui
     }
     case APP_HW_LED_SOLID:
     default:
+        handle->led_off_applied = false;
         for (size_t i = 0; i < MOSAICO_INTERACT_LED_COUNT; ++i) {
             frame[i] = (mosaico_interact_rgb_t){r, g, b};
         }

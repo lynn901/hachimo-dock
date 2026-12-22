@@ -8,8 +8,12 @@ safely shared with logs and screenshots without opening raw serial ports.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import ctypes
+import glob
+import hashlib
+import http.client
 import json
 import os
 import platform
@@ -23,12 +27,14 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import wave
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 def trim_utf8_bytes(text: str, max_bytes: int = 88) -> str:
@@ -120,6 +126,49 @@ def parse_workbuddy_state(records: list[dict[str, Any]], file_age_s: float) -> t
         return ("done", "WorkBuddy 本轮任务已完成！")
     return ("working", "WorkBuddy 正在执行任务…")
 
+
+def parse_dsh_state(path: Path, file_age_s: float) -> tuple[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return ("idle", "DSH 待命中，等待工作指令。")
+
+    rows = data.get("record", {}).get("rows", {})
+    if not isinstance(rows, dict):
+        return ("idle", "DSH 待命中，等待工作指令。")
+
+    tb = rows.get("turnBoundary", {}).get("val")
+    tb = tb if isinstance(tb, dict) else {}
+    appr = rows.get("approvalState", {}).get("val")
+    appr = appr if isinstance(appr, dict) else {}
+    title_raw = rows.get("title", {}).get("val")
+    title_str = str(title_raw or "").strip().replace("\n", " ")[:16]
+    uq = rows.get("userQuestions", {}).get("val")
+
+    turn_open = (tb.get("openTurnStartSeq") is not None) or bool(appr.get("turnOpen"))
+    step_kind = ""
+    lsb = tb.get("lastStepBoundary")
+    if isinstance(lsb, dict):
+        step_kind = str(lsb.get("kind") or "")
+
+    if turn_open:
+        if file_age_s >= 120.0:
+            return ("idle", "DSH 待命中，等待工作指令。")
+        has_questions = (isinstance(uq, list) and len(uq) > 0) or (
+            isinstance(uq, dict) and bool(uq.get("questions") or uq.get("pending"))
+        )
+        if has_questions:
+            return ("waiting", f"DSH 等待确认: {title_str}" if title_str else "DSH 等待你的确认…")
+        if step_kind == "start":
+            if file_age_s >= 12.0:
+                return ("thinking", f"DSH 正在思考: {title_str}" if title_str else "DSH 正在思考…")
+            return ("working", f"DSH 正在执行: {title_str}" if title_str else "DSH 正在执行任务…")
+        return ("thinking", f"DSH 正在思考: {title_str}" if title_str else "DSH 正在思考…")
+
+    if step_kind == "end" and file_age_s < 30.0:
+        return ("done", "DSH 本轮任务已完成！")
+    return ("idle", "DSH 待命中，等待工作指令。")
+
 SERVICE_ID = "0x4844"
 METHOD_SET_AGENT = "1"
 METHOD_SET_PC_STATS = "2"
@@ -141,13 +190,19 @@ DEFAULT_PC_BRIGHTNESS_CFG: dict[str, Any] = {
     "enabled": True,
     "min_pct": 5,
     "max_pct": 95,
-    "poll_interval_s": 1.5,
+    "poll_interval_s": 4.0,
     "ema_alpha": 0.20,
     "deadband_pct": 8,
     "ramp_step_pct": 3,
     "ramp_interval_s": 0.08,
     "follow_device_switch": True,
     "display_calibration": {
+        "Q2789": {
+            "ddc_offset": -10.0,
+            "ddc_scale": 1.0,
+            "ddc_min": 10,
+            "ddc_max": 100,
+        },
         "PM1402": {
             "ddc_offset": 16.0,
             "ddc_scale": 2.39,
@@ -450,7 +505,7 @@ def load_pc_brightness_cfg() -> dict[str, Any]:
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["min_pct"] = max(1, min(90, int(cfg["min_pct"])))
     cfg["max_pct"] = max(cfg["min_pct"] + 5, min(100, int(cfg["max_pct"])))
-    cfg["poll_interval_s"] = max(0.8, min(30.0, float(cfg["poll_interval_s"])))
+    cfg["poll_interval_s"] = max(1.0, min(30.0, float(cfg["poll_interval_s"])))
     cfg["ema_alpha"] = max(0.05, min(1.0, float(cfg["ema_alpha"])))
     cfg["deadband_pct"] = max(1, min(25, int(cfg["deadband_pct"])))
     cfg["ramp_step_pct"] = max(1, min(20, int(cfg["ramp_step_pct"])))
@@ -487,13 +542,456 @@ PROJECT_DIR = SCRIPT_DIR.parent
 WORKSPACE_ROOT = PROJECT_DIR.parent.parent
 
 
-def call_rpc_raw(
+class _GatewayRpcClient:
+    """Keep-alive HTTP client for ESP-Iris gateway raw RPC, avoiding per-call subprocesses."""
+
+    def __init__(self, workspace_root: Path, project_dir: Path) -> None:
+        self._workspace = workspace_root.resolve()
+        self._project = project_dir.resolve()
+        self._project_id = hashlib.sha256(
+            (str(self._workspace) + "\0" + str(self._project)).encode("utf-8")
+        ).hexdigest()
+        state_root = Path(
+            os.environ.get("ESP_MOSAICO_STATE_DIR")
+            or (Path.home() / "Library" / "Application Support" / "esp-mosaico" / "0.2")
+        )
+        self._conn_file = state_root / "project-sessions" / self._project_id / "connection.json"
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._host: str | None = None
+        self._port: int | None = None
+        self._cached_device_id: str | None = None
+
+    def _close_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._close_conn()
+            self._host = None
+            self._port = None
+            self._cached_device_id = None
+
+    def _load_endpoint(self) -> tuple[str, int]:
+        info = json.loads(self._conn_file.read_text(encoding="utf-8"))
+        parsed = urlparse(str(info.get("url") or ""))
+        if not parsed.hostname or not parsed.port:
+            raise RuntimeError("invalid gateway connection url")
+        return parsed.hostname, parsed.port
+
+    def _ensure_conn(self, timeout_s: float) -> http.client.HTTPConnection:
+        host, port = self._load_endpoint()
+        if self._conn is None or self._host != host or self._port != port:
+            self._close_conn()
+            self._conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+            self._host = host
+            self._port = port
+            self._cached_device_id = None
+        else:
+            self._conn.timeout = timeout_s
+            if self._conn.sock is not None:
+                self._conn.sock.settimeout(timeout_s)
+        return self._conn
+
+    def _request_json(
+        self, method: str, path: str, body: dict[str, Any] | None, timeout_s: float
+    ) -> tuple[int, dict[str, Any]]:
+        conn = self._ensure_conn(timeout_s)
+        headers = {"Connection": "keep-alive"}
+        encoded: bytes | None = None
+        if body is not None:
+            encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(encoded))
+        conn.request(method, path, body=encoded, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        data = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+        return resp.status, data
+
+    def _resolve_device(self, device_id: str | None, timeout_s: float) -> str:
+        if device_id:
+            return device_id
+        if self._cached_device_id:
+            return self._cached_device_id
+        status, data = self._request_json("GET", "/v2/devices", None, timeout_s)
+        if status != 200:
+            raise RuntimeError(f"gateway /v2/devices returned {status}")
+        connected = [d["device_id"] for d in data.get("devices", []) if d.get("connected")]
+        if len(connected) == 1:
+            self._cached_device_id = str(connected[0])
+            return self._cached_device_id
+        raise RuntimeError(f"expected 1 connected device, got {len(connected)}")
+
+    def call_raw(
+        self,
+        service_id: str,
+        method_id: str,
+        raw_payload: str,
+        device_id: str | None,
+        deadline_ms: int,
+    ) -> bytes:
+        timeout_s = max(2.0, deadline_ms / 1000.0 + 1.5)
+        body = {
+            "service_id": int(service_id, 0),
+            "method_id": int(method_id, 0),
+            "payload_text": raw_payload,
+            "deadline_ms": deadline_ms,
+        }
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    target_id = self._resolve_device(device_id, timeout_s)
+                    status, resp = self._request_json(
+                        "POST", f"/v2/devices/{target_id}/rpc/raw", body, timeout_s
+                    )
+                    if status == 200:
+                        b64 = resp.get("payload_base64") or ""
+                        return base64.b64decode(b64) if b64 else b""
+                    if status in (404, 409) and attempt == 0:
+                        self._cached_device_id = None
+                        continue
+                    raise RuntimeError(f"gateway rpc HTTP {status}: {resp}")
+                except Exception:
+                    self._close_conn()
+                    self._cached_device_id = None
+                    if attempt == 1:
+                        raise
+        raise RuntimeError("gateway rpc failed")
+
+
+_GATEWAY_RPC = _GatewayRpcClient(WORKSPACE_ROOT, PROJECT_DIR)
+WIFI_ENDPOINT_CFG_PATH = Path.home() / ".hachimo_wifi_endpoint.json"
+VALID_TRANSPORT_MODES = ("auto", "usb", "wifi")
+_TRANSPORT_LOCK = threading.Lock()
+_ACTIVE_TRANSPORT = "unknown"
+_LAST_DEV_CONN_MODE: str | None = None
+
+
+def _load_transport_config() -> dict[str, Any]:
+    cfg: dict[str, Any] = {"mode": "auto", "host": "", "port": 19772, "http_port": 8080}
+    try:
+        if WIFI_ENDPOINT_CFG_PATH.exists():
+            raw = json.loads(WIFI_ENDPOINT_CFG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                mode = str(raw.get("mode") or "auto").lower()
+                if mode in VALID_TRANSPORT_MODES:
+                    cfg["mode"] = mode
+                host = str(raw.get("host") or "").strip()
+                if host:
+                    cfg["host"] = host
+                if raw.get("port"):
+                    cfg["port"] = int(raw["port"])
+                if raw.get("http_port"):
+                    cfg["http_port"] = int(raw["http_port"])
+    except Exception:
+        pass
+    env_mode = os.environ.get("HACHIMO_TRANSPORT", "").strip().lower()
+    if env_mode in VALID_TRANSPORT_MODES:
+        cfg["mode"] = env_mode
+    env_ep = os.environ.get("HACHIMO_TCP_ENDPOINT", "").strip()
+    if env_ep:
+        ep = env_ep[4:] if env_ep.startswith("tcp:") else env_ep
+        if ":" in ep:
+            h, p = ep.rsplit(":", 1)
+            cfg["host"], cfg["port"] = h.strip(), int(p)
+        else:
+            cfg["host"] = ep
+    return cfg
+
+
+def _save_transport_config(
+    *,
+    mode: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    http_port: int | None = None,
+) -> dict[str, Any]:
+    with _TRANSPORT_LOCK:
+        cfg = _load_transport_config()
+        if mode is not None:
+            m = mode.strip().lower()
+            if m not in VALID_TRANSPORT_MODES:
+                raise ValueError(f"invalid transport mode: {mode}")
+            cfg["mode"] = m
+        if host is not None:
+            cfg["host"] = host.strip()
+        if port is not None:
+            cfg["port"] = int(port)
+        if http_port is not None:
+            cfg["http_port"] = int(http_port)
+        WIFI_ENDPOINT_CFG_PATH.write_text(
+            json.dumps(cfg, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        return cfg
+
+
+def _save_wifi_endpoint(host: str, port: int = 19772, http_port: int | None = None) -> None:
+    if not host:
+        return
+    try:
+        cfg = _load_transport_config()
+        next_http = int(http_port) if http_port else int(cfg.get("http_port", 8080))
+        if (
+            cfg.get("host") == host
+            and int(cfg.get("port", 19772)) == port
+            and int(cfg.get("http_port", 8080)) == next_http
+        ):
+            return
+        _save_transport_config(host=host, port=port, http_port=next_http)
+    except Exception:
+        pass
+
+
+class _HttpWifiRpcClient:
+    """Lightweight HTTP Keep-Alive RPC client for Wi-Fi connection (device port 8080)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._endpoint: tuple[str, int] | None = None
+        self._last_fail_mono: float = 0.0
+
+    def _load_target(self) -> tuple[str, int] | None:
+        cfg = _load_transport_config()
+        host = str(cfg.get("host") or "").strip()
+        if host:
+            return host, int(cfg.get("http_port") or 8080)
+        return None
+
+    def has_target(self) -> bool:
+        return self._load_target() is not None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+            self._last_fail_mono = 0.0
+
+    def _close_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+            self._endpoint = None
+
+    def call_raw(self, method_id: str, raw_payload: str, deadline_ms: int) -> bytes:
+        target = self._load_target()
+        if target is None:
+            raise RuntimeError("no Wi-Fi host configured")
+        host, port = target
+        timeout_s = max(1.5, min(6.0, deadline_ms / 1000.0))
+        with self._lock:
+            if (
+                self._conn is None
+                and self._last_fail_mono > 0.0
+                and (time.monotonic() - self._last_fail_mono) < 1.5
+            ):
+                raise RuntimeError("wifi http reconnect cooldown")
+            for attempt in range(2):
+                try:
+                    if self._conn is None or self._endpoint != (host, port):
+                        self._close_locked()
+                        self._conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+                        self._endpoint = (host, port)
+                    self._conn.timeout = timeout_s
+                    self._conn.request(
+                        "POST",
+                        f"/rpc/{method_id}",
+                        body=raw_payload.encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = self._conn.getresponse()
+                    data = resp.read()
+                    if resp.status >= 400:
+                        raise RuntimeError(f"wifi http {resp.status}: {data[:120]!r}")
+                    self._last_fail_mono = 0.0
+                    return data
+                except Exception:
+                    self._close_locked()
+                    if attempt == 0:
+                        continue
+                    self._last_fail_mono = time.monotonic()
+                    raise
+        raise RuntimeError("wifi http request failed")
+
+
+_HTTP_WIFI_RPC = _HttpWifiRpcClient()
+
+
+class _DirectTcpRpcClient:
+    """Single-connection Wi-Fi TCP RPC client using ESP-Iris DeviceSession directly."""
+
+    def __init__(self, workspace_root: Path) -> None:
+        self._iris_tools = str(
+            workspace_root / "submodule" / "esp-mosaico-utils" / "ESP-Iris" / "components" / "esp_iris" / "tools"
+        )
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._session: Any = None
+        self._run_task: Any = None
+        self._endpoint: tuple[str, int] | None = None
+        self._last_fail_mono: float = 0.0
+        self._owner_id: bytes = hashlib.sha256(b"hachimo-bridge-tcp-owner-v1").digest()[:16]
+
+    def _load_target(self) -> tuple[str, int] | None:
+        cfg = _load_transport_config()
+        host = str(cfg.get("host") or "").strip()
+        if host:
+            return host, int(cfg.get("port") or 19772)
+        return None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._loop is not None:
+                fut = asyncio.run_coroutine_threadsafe(self._close_session_async(), self._loop)
+                try:
+                    fut.result(timeout=3.0)
+                except Exception:
+                    pass
+            self._last_fail_mono = 0.0
+
+    def has_target(self) -> bool:
+        return self._load_target() is not None
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        if self._loop is None:
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner() -> None:
+                asyncio.set_event_loop(loop)
+                ready.set()
+                loop.run_forever()
+
+            t = threading.Thread(target=_runner, name="hachimo-tcp-loop", daemon=True)
+            t.start()
+            ready.wait(timeout=2.0)
+            self._loop = loop
+            self._thread = t
+        return self._loop
+
+    async def _close_session_async(self) -> None:
+        sess = self._session
+        task = self._run_task
+        self._session = None
+        self._run_task = None
+        self._endpoint = None
+        if sess is not None:
+            try:
+                await sess.close()
+            except Exception:
+                pass
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+    async def _ensure_ready_async(self, host: str, port: int, timeout_s: float) -> Any:
+        if self._iris_tools not in sys.path:
+            sys.path.insert(0, self._iris_tools)
+        from iris_gateway.link import TcpLink  # type: ignore
+        from iris_gateway.session import DeviceSession, SessionState  # type: ignore
+
+        if (
+            self._session is not None
+            and self._endpoint == (host, port)
+            and self._session.state is SessionState.READY
+            and not self._session._closed
+            and self._run_task is not None
+            and not self._run_task.done()
+        ):
+            return self._session
+
+        await self._close_session_async()
+        link = await asyncio.wait_for(TcpLink.open(host, port, console=True), timeout=min(4.0, timeout_s))
+
+        async def _noop_ev(_ev: dict[str, Any]) -> None:
+            return None
+
+        async def _noop_ready(_sess: Any) -> None:
+            return None
+
+        sess = DeviceSession(link, on_event=_noop_ev, on_ready=_noop_ready, owner_id=self._owner_id)
+        run_task = asyncio.create_task(sess.run())
+        self._session = sess
+        self._run_task = run_task
+        self._endpoint = (host, port)
+
+        deadline = time.monotonic() + min(5.0, timeout_s)
+        while time.monotonic() < deadline:
+            if sess.state is SessionState.READY:
+                return sess
+            if run_task.done():
+                exc = run_task.exception()
+                await self._close_session_async()
+                raise RuntimeError(f"tcp session closed during handshake: {exc!r}")
+            await asyncio.sleep(0.05)
+
+        await self._close_session_async()
+        raise TimeoutError(f"tcp session handshake timed out for {host}:{port}")
+
+    async def _call_async(
+        self, host: str, port: int, service_id: int, method_id: int, raw_payload: str, deadline_ms: int
+    ) -> bytes:
+        timeout_s = max(3.0, deadline_ms / 1000.0 + 1.5)
+        try:
+            sess = await self._ensure_ready_async(host, port, timeout_s)
+            return await sess.rpc(service_id, method_id, raw_payload.encode("utf-8"), deadline_ms=deadline_ms)
+        except Exception:
+            await self._close_session_async()
+            raise
+
+    def call_raw(
+        self,
+        service_id: str,
+        method_id: str,
+        raw_payload: str,
+        deadline_ms: int,
+    ) -> bytes:
+        target = self._load_target()
+        if target is None:
+            raise RuntimeError("no Wi-Fi TCP target configured")
+        host, port = target
+        with self._lock:
+            if (
+                self._session is None
+                and self._last_fail_mono > 0.0
+                and (time.monotonic() - self._last_fail_mono) < 2.5
+            ):
+                raise RuntimeError("tcp reconnect cooldown")
+            loop = self._ensure_loop()
+            fut = asyncio.run_coroutine_threadsafe(
+                self._call_async(host, port, int(service_id, 0), int(method_id, 0), raw_payload, deadline_ms),
+                loop,
+            )
+            try:
+                return fut.result(timeout=max(5.0, deadline_ms / 1000.0 + 4.0))
+            except Exception:
+                self._last_fail_mono = time.monotonic()
+                raise
+
+
+_DIRECT_TCP_RPC = _DirectTcpRpcClient(WORKSPACE_ROOT)
+_LAST_SUBPROC_RECOVERY_MONO = 0.0
+_SUBPROC_RECOVERY_COOLDOWN_S = 8.0
+
+
+def _call_rpc_raw_subprocess(
     method_id: str,
-    payload: dict[str, Any] | None = None,
+    raw_payload: str,
     device_id: str | None = None,
     deadline_ms: int = 4000,
 ) -> bytes:
-    raw_payload = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":"))
     cmd = [
         sys.executable,
         str(WORKSPACE_ROOT / "mosaico.py"),
@@ -516,12 +1014,14 @@ def call_rpc_raw(
         cwd=str(WORKSPACE_ROOT),
         capture_output=True,
         text=True,
+        timeout=max(8.0, deadline_ms / 1000.0 + 6.0),
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(
             f"mosaico rpc failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
         )
+    _GATEWAY_RPC.reset()
     outer = json.loads(proc.stdout)
     resp = outer.get("response", {})
     b64 = resp.get("payload_base64") or ""
@@ -530,16 +1030,132 @@ def call_rpc_raw(
     return base64.b64decode(b64)
 
 
+def get_transport_status() -> dict[str, Any]:
+    cfg = _load_transport_config()
+    return {
+        "mode": cfg["mode"],
+        "active": _ACTIVE_TRANSPORT,
+        "wifi_host": cfg["host"],
+        "wifi_http_port": cfg["http_port"],
+        "wifi_port": cfg["port"],
+    }
+
+
+def set_transport_mode(
+    mode: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    http_port: int | None = None,
+) -> dict[str, Any]:
+    cfg = _save_transport_config(mode=mode, host=host, port=port, http_port=http_port)
+    if cfg["mode"] == "usb" or host is not None or port is not None or http_port is not None:
+        _DIRECT_TCP_RPC.close()
+        _HTTP_WIFI_RPC.close()
+    return get_transport_status()
+
+
+def _call_wifi_raw(method_id: str, raw_payload: str, deadline_ms: int) -> bytes:
+    try:
+        return _HTTP_WIFI_RPC.call_raw(method_id, raw_payload, deadline_ms)
+    except Exception as http_exc:
+        try:
+            return _DIRECT_TCP_RPC.call_raw(SERVICE_ID, method_id, raw_payload, deadline_ms)
+        except Exception:
+            raise http_exc
+
+
+def call_rpc_raw(
+    method_id: str,
+    payload: dict[str, Any] | None = None,
+    device_id: str | None = None,
+    deadline_ms: int = 4000,
+) -> bytes:
+    global _ACTIVE_TRANSPORT, _LAST_SUBPROC_RECOVERY_MONO
+    raw_payload = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":"))
+    mode = _load_transport_config()["mode"]
+
+    if mode == "wifi":
+        res = _call_wifi_raw(method_id, raw_payload, deadline_ms)
+        _ACTIVE_TRANSPORT = "wifi"
+        return res
+
+    if mode == "usb":
+        try:
+            res = _GATEWAY_RPC.call_raw(SERVICE_ID, method_id, raw_payload, device_id, deadline_ms)
+            _ACTIVE_TRANSPORT = "usb"
+            return res
+        except Exception:
+            res = _call_rpc_raw_subprocess(method_id, raw_payload, device_id=device_id, deadline_ms=deadline_ms)
+            _ACTIVE_TRANSPORT = "usb"
+            return res
+
+    # mode == "auto": prefer USB gateway; when USB serial is present, auto-recover shared gateway
+    # via subprocess before falling back to Wi-Fi HTTP/TCP.
+    try:
+        res = _GATEWAY_RPC.call_raw(SERVICE_ID, method_id, raw_payload, device_id, deadline_ms)
+        _ACTIVE_TRANSPORT = "usb"
+        return res
+    except Exception as gw_exc:
+        usb_present = bool(glob.glob("/dev/cu.usbmodem*"))
+        now_m = time.monotonic()
+        tried_subproc = False
+        if usb_present and (now_m - _LAST_SUBPROC_RECOVERY_MONO) >= _SUBPROC_RECOVERY_COOLDOWN_S:
+            _LAST_SUBPROC_RECOVERY_MONO = now_m
+            tried_subproc = True
+            try:
+                res = _call_rpc_raw_subprocess(
+                    method_id, raw_payload, device_id=device_id, deadline_ms=deadline_ms
+                )
+                _ACTIVE_TRANSPORT = "usb"
+                return res
+            except Exception:
+                pass
+        if _HTTP_WIFI_RPC.has_target() or _DIRECT_TCP_RPC.has_target():
+            try:
+                res = _call_wifi_raw(method_id, raw_payload, deadline_ms)
+                _ACTIVE_TRANSPORT = "wifi"
+                return res
+            except Exception:
+                if (
+                    not tried_subproc
+                    and (time.monotonic() - _LAST_SUBPROC_RECOVERY_MONO) >= _SUBPROC_RECOVERY_COOLDOWN_S
+                ):
+                    _LAST_SUBPROC_RECOVERY_MONO = time.monotonic()
+                    res = _call_rpc_raw_subprocess(
+                        method_id, raw_payload, device_id=device_id, deadline_ms=deadline_ms
+                    )
+                    _ACTIVE_TRANSPORT = "usb"
+                    return res
+                raise
+        if not tried_subproc:
+            _LAST_SUBPROC_RECOVERY_MONO = time.monotonic()
+            res = _call_rpc_raw_subprocess(method_id, raw_payload, device_id=device_id, deadline_ms=deadline_ms)
+            _ACTIVE_TRANSPORT = "usb"
+            return res
+        raise gw_exc
+
+
 def call_rpc(
     method_id: str,
     payload: dict[str, Any] | None = None,
     device_id: str | None = None,
     deadline_ms: int = 4000,
 ) -> dict[str, Any]:
+    global _LAST_DEV_CONN_MODE
     raw = call_rpc_raw(method_id, payload, device_id=device_id, deadline_ms=deadline_ms)
     if not raw:
         return {"ok": False}
-    return json.loads(raw.decode("utf-8", errors="replace"))
+    data = json.loads(raw.decode("utf-8", errors="replace"))
+    if isinstance(data, dict):
+        if data.get("wifi_conn") and data.get("wifi_ip"):
+            hp = int(data["http_port"]) if data.get("http_port") else None
+            _save_wifi_endpoint(str(data["wifi_ip"]), http_port=hp)
+        dev_mode = str(data.get("conn_mode") or "").lower()
+        if dev_mode in VALID_TRANSPORT_MODES and dev_mode != _LAST_DEV_CONN_MODE:
+            _LAST_DEV_CONN_MODE = dev_mode
+            if _load_transport_config()["mode"] != dev_mode:
+                set_transport_mode(mode=dev_mode)
+    return data
 
 
 def decode_ima_adpcm(data: bytes) -> bytes:
@@ -1266,14 +1882,11 @@ def cmd_quota(args: argparse.Namespace) -> None:
 
 
 def cmd_demo(args: argparse.Namespace) -> None:
-    stats = read_host_stats()
-    print("[1/5] Pushing host stats:", stats)
-    print(call_rpc(METHOD_SET_PC_STATS, stats, args.device_id))
-
     steps = [
         (0, "AGY", "thinking", "Inspecting codebase and dependencies..."),
         (0, "AGY", "working", "Implementing HachimoDock on ESP-Mosaico..."),
         (1, "WorkBuddy", "done", "Simulator & build checks passed!"),
+        (2, "DSH", "thinking", "DeepSeek Harness 正在推理规划中…"),
     ]
     for slot, name, state, bubble in steps:
         print(f"Push agent [{slot}] {name} -> {state}")
@@ -1290,6 +1903,19 @@ def cmd_demo(args: argparse.Namespace) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
+    if getattr(args, "transport", None) or getattr(args, "tcp", None):
+        host_arg: str | None = None
+        port_arg: int | None = None
+        if getattr(args, "tcp", None):
+            ep = str(args.tcp).strip()
+            if ep.startswith("tcp:"):
+                ep = ep[4:]
+            if ":" in ep:
+                h, p = ep.rsplit(":", 1)
+                host_arg, port_arg = h.strip(), int(p)
+            else:
+                host_arg = ep
+        set_transport_mode(mode=getattr(args, "transport", None), host=host_arg, port=port_arg)
     rpc_lock = threading.Lock()
     state_lock = threading.Lock()
     wake_ev = threading.Event()
@@ -1313,12 +1939,16 @@ def cmd_serve(args: argparse.Namespace) -> None:
     slot_meta: dict[int, dict[str, Any]] = {
         0: {"name": "AGY", "state": "idle", "bubble": "准备就绪，在桌旁陪你。", "ts": 0.0, "active": True},
         1: {"name": "WorkBuddy", "state": "idle", "bubble": "等待工作指令或桥接推送…", "ts": 0.0, "active": False},
-        2: {"name": "AGENT 3", "state": "sleep", "bubble": "休息小憩中…", "ts": 0.0, "active": False},
+        2: {"name": "DSH", "state": "idle", "bubble": "DSH 待命中，等待工作指令。", "ts": 0.0, "active": False},
     }
     last_sent: dict[int, tuple[str, str, str, bool] | None] = {0: None, 1: None, 2: None}
+    prev_fp_sig: dict[str, tuple[str, int, int, str]] = {}
+    last_push_mono: dict[str, float] = {}
+    slot_to_watch_key: dict[int, str] = {0: "agy", 1: "workbuddy", 2: "dsh"}
     watcher_info: dict[str, dict[str, Any]] = {
         "agy": {"file": "", "state": "", "checked_ts": 0.0},
         "workbuddy": {"file": "", "state": "", "checked_ts": 0.0},
+        "dsh": {"file": "", "state": "", "checked_ts": 0.0},
     }
     health: dict[str, Any] = {
         "rpc_ok_count": 0,
@@ -1374,6 +2004,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     device_offline[0] = False
                     for sk in last_sent:
                         last_sent[sk] = None
+                    prev_fp_sig.clear()
+                    last_push_mono.clear()
                     last_quota_sent[0] = None
                     if pending_quota[0] is None and (
                         quota_state.get("agy_valid") or quota_state.get("wb_valid")
@@ -1391,10 +2023,21 @@ def cmd_serve(args: argparse.Namespace) -> None:
             raise
 
     def send_rpc_locked(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        global _LAST_DEV_CONN_MODE
         raw = send_rpc_raw_locked(method, payload)
         if not raw:
             return {"ok": False}
-        return json.loads(raw.decode("utf-8", errors="replace"))
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        if isinstance(data, dict):
+            if data.get("wifi_conn") and data.get("wifi_ip"):
+                hp = int(data["http_port"]) if data.get("http_port") else None
+                _save_wifi_endpoint(str(data["wifi_ip"]), http_port=hp)
+            dev_mode = str(data.get("conn_mode") or "").lower()
+            if dev_mode in VALID_TRANSPORT_MODES and dev_mode != _LAST_DEV_CONN_MODE:
+                _LAST_DEV_CONN_MODE = dev_mode
+                if _load_transport_config()["mode"] != dev_mode:
+                    set_transport_mode(mode=dev_mode)
+        return data
 
     def enqueue_agent(data: dict[str, Any]) -> dict[str, Any]:
         slot = int(data.get("slot", 0))
@@ -1404,6 +2047,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         state = str(data.get("state") or "idle").lower()
         bubble = trim_utf8_bytes(str(data.get("bubble") or ""), 88)
         active = bool(data.get("active", True))
+        heartbeat = bool(data.get("_heartbeat", False))
         with state_lock:
             seq_counter[0] += 1
             item = {
@@ -1412,6 +2056,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 "state": state,
                 "bubble": bubble,
                 "active": active,
+                "_heartbeat": heartbeat,
                 "_seq": seq_counter[0],
                 "_mono": time.monotonic(),
             }
@@ -1525,12 +2170,15 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 with state_lock:
                     daytalk_state["last_error"] = str(exc)
                 print(f"[daytalk] {exc}", file=sys.stderr)
-            stop_ev.wait(2.0)
+            with state_lock:
+                mic_en = bool(daytalk_state.get("mic_enabled"))
+            stop_ev.wait(2.5 if mic_en else 5.0)
 
     def transcript_watcher() -> None:
         home = Path.home()
         agy_root = home / ".gemini" / "antigravity-cli" / "brain"
         wb_root = home / ".workbuddy" / "projects"
+        dsh_root = home / ".dsh" / "storages" / "session_projcache" / "sessions"
 
         def newest_under(root: Path, rel_glob: str) -> Path | None:
             if not root.exists():
@@ -1547,12 +2195,13 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     continue
             return best_fp
 
-        prev_fp_sig: dict[str, tuple[str, int, int, str]] = {}
         while not stop_ev.is_set():
             now_wall = time.time()
+            now_mono = time.monotonic()
             targets = [
                 ("agy", 0, "AGY", agy_root, "*/.system_generated/logs/transcript.jsonl", parse_agy_state),
                 ("workbuddy", 1, "WorkBuddy", wb_root, "*/*.jsonl", parse_workbuddy_state),
+                ("dsh", 2, "DSH", dsh_root, "*.json", parse_dsh_state),
             ]
             for key, slot, agent_name, root, rel_glob, parser in targets:
                 try:
@@ -1561,19 +2210,31 @@ def cmd_serve(args: argparse.Namespace) -> None:
                         continue
                     st = fp.stat()
                     file_age_s = max(0.0, now_wall - st.st_mtime)
-                    recs = read_tail_jsonl(fp)
-                    new_state, new_bubble = parser(recs, file_age_s)
+                    if key == "dsh":
+                        new_state, new_bubble = parser(fp, file_age_s)
+                        file_label = fp.name
+                    else:
+                        recs = read_tail_jsonl(fp)
+                        new_state, new_bubble = parser(recs, file_age_s)
+                        file_label = f"{fp.parent.name}/{fp.name}" if key == "workbuddy" else fp.parents[2].name
                     sig = (str(fp), int(st.st_mtime_ns), int(st.st_size), new_state)
+                    force_heartbeat = False
                     with state_lock:
                         watcher_info[key] = {
-                            "file": f"{fp.parent.name}/{fp.name}" if key == "workbuddy" else fp.parents[2].name,
+                            "file": file_label,
                             "state": new_state,
                             "checked_ts": round(now_wall, 3),
                         }
                         already = prev_fp_sig.get(key)
                         if already == sig:
-                            continue
+                            if new_state in ("thinking", "working") and (
+                                now_mono - last_push_mono.get(key, 0.0)
+                            ) >= 30.0:
+                                force_heartbeat = True
+                            else:
+                                continue
                         prev_fp_sig[key] = sig
+                        last_push_mono[key] = now_mono
                         other_busy = any(
                             k != slot and (
                                 pending_agents.get(k, {}).get("state") in ("thinking", "working")
@@ -1589,15 +2250,16 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             "state": new_state,
                             "bubble": new_bubble,
                             "active": active,
+                            "_heartbeat": force_heartbeat,
                         }
                     )
                 except Exception as exc:
                     print(f"[watch:{key}] {exc}", file=sys.stderr)
-            stop_ev.wait(0.6)
+            stop_ev.wait(1.5)
 
     def rpc_worker() -> None:
         while not stop_ev.is_set():
-            wake_ev.wait(timeout=1.0)
+            wake_ev.wait(timeout=3.0)
             wake_ev.clear()
             if stop_ev.is_set():
                 break
@@ -1664,7 +2326,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 }
                 dedup_sig = (item["name"], item["state"], item["bubble"], item["active"])
                 with state_lock:
-                    if last_sent.get(item["slot"]) == dedup_sig:
+                    if not item.get("_heartbeat") and last_sent.get(item["slot"]) == dedup_sig:
                         slot_meta[item["slot"]] = {
                             "name": item["name"],
                             "state": item["state"],
@@ -1685,13 +2347,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
                             "active": item["active"],
                         }
                 except Exception as exc:
+                    with state_lock:
+                        wkey = slot_to_watch_key.get(item["slot"])
+                        if wkey:
+                            prev_fp_sig.pop(wkey, None)
+                            last_push_mono.pop(wkey, None)
                     print(f"[agent] {exc}", file=sys.stderr)
-
-            if stats_item is not None:
-                try:
-                    send_rpc_locked(METHOD_SET_PC_STATS, stats_item)
-                except Exception as exc:
-                    print(f"[stats] {exc}", file=sys.stderr)
 
             if quota_item is not None:
                 try:
@@ -1750,6 +2411,105 @@ def cmd_serve(args: argparse.Namespace) -> None:
                         pc_brightness_state["last_error"] = str(exc)
             stop_ev.wait(interval)
 
+    TRANSPORT_UI_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HachimoDock 连接方式控制</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0e0c15;color:#f7f2eb;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;justify-content:center;padding:28px 16px}
+.card{width:100%;max-width:480px;background:#171421;border:1px solid #2e283d;border-radius:20px;padding:22px}
+h1{margin:0 0 6px;font-size:20px;font-weight:600}
+.sub{color:#a89ec0;font-size:13px;margin-bottom:18px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#1f1b2d;border-radius:12px;margin-bottom:10px;font-size:14px}
+.pill{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#262033;color:#c4bcd4}
+.pill.ok{background:#123528;color:#34d399}
+.pill.usb{background:#162942;color:#60a5fa}
+.pill.wifi{background:#2a1d47;color:#a78bfa}
+.pill.err{background:#3a1924;color:#fb7185}
+.modes{display:grid;grid-template-columns:1fr;gap:10px;margin:16px 0}
+.btn{cursor:pointer;border:1px solid #2e283d;background:#211c30;color:#f7f2eb;border-radius:14px;padding:13px 16px;text-align:left;transition:all .15s}
+.btn:hover{border-color:#5a4d7a;background:#29233b}
+.btn.active{border-color:#a78bfa;background:#2c2246}
+.btn .t{font-size:15px;font-weight:600;margin-bottom:3px}
+.btn .d{font-size:12px;color:#a89ec0}
+.form{margin-top:16px;padding-top:16px;border-top:1px solid #2e283d;display:grid;grid-template-columns:1fr 92px;gap:8px}
+input{background:#110f1a;border:1px solid #2e283d;border-radius:10px;padding:9px 12px;color:#f7f2eb;font-size:13px;width:100%}
+.save{grid-column:1/-1;cursor:pointer;border:0;border-radius:10px;padding:10px;background:#7c3aed;color:#fff;font-size:14px;font-weight:600}
+.save:hover{background:#6d28d9}
+.msg{margin-top:10px;font-size:12px;color:#a89ec0;min-height:16px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>HachimoDock 连接管理</h1>
+  <div class="sub">支持 USB 有线与 Wi-Fi 无线两种连接方式，电脑端与设备端控制中心双向同步</div>
+  <div class="row"><span>当前生效通道</span><span id="active" class="pill">--</span></div>
+  <div class="row"><span>当前连接模式</span><span id="mode" class="pill">--</span></div>
+  <div class="row"><span>设备 Wi-Fi IP</span><span id="ip" class="pill">--</span></div>
+  <div class="modes">
+    <button class="btn" data-mode="auto" onclick="setMode('auto')">
+      <div class="t">自动切换（推荐）</div>
+      <div class="d">优先使用 USB；拔掉数据线或仅供电时自动切换至 Wi-Fi</div>
+    </button>
+    <button class="btn" data-mode="usb" onclick="setMode('usb')">
+      <div class="t">仅 USB 连接</div>
+      <div class="d">通过 USB-C 数据线与 ESP-Iris 网关通信</div>
+    </button>
+    <button class="btn" data-mode="wifi" onclick="setMode('wifi')">
+      <div class="t">仅 Wi-Fi 连接</div>
+      <div class="d">通过局域网 HTTP RPC（端口 8080）无线通信</div>
+    </button>
+  </div>
+  <div class="form">
+    <input id="host" placeholder="设备 Wi-Fi IP，例如 172.20.220.92">
+    <input id="http_port" type="number" placeholder="8080">
+    <button class="save" onclick="saveEndpoint()">保存 Wi-Fi 地址</button>
+  </div>
+  <div class="msg" id="msg"></div>
+</div>
+<script>
+const modeLabels={auto:'自动切换',usb:'仅 USB',wifi:'仅 Wi-Fi'};
+async function refresh(){
+  try{
+    const [tRes,hRes]=await Promise.all([fetch('/transport'),fetch('/health')]);
+    const t=await tRes.json();
+    const h=await hRes.json();
+    const act=t.active||'unknown';
+    const actEl=document.getElementById('active');
+    const online=h.last_rpc_ok_ts>0 && (!h.last_rpc_err || act!=='unknown');
+    actEl.textContent=act==='usb'?'USB 在线':(act==='wifi'?'Wi-Fi 在线':'连接中 / 离线');
+    actEl.className='pill '+(act==='usb'?'usb':(act==='wifi'?'wifi':(online?'ok':'err')));
+    document.getElementById('mode').textContent=modeLabels[t.mode]||t.mode;
+    document.getElementById('ip').textContent=t.wifi_host?(t.wifi_host+':'+(t.wifi_http_port||8080)):'未配置';
+    document.querySelectorAll('.btn').forEach(b=>b.classList.toggle('active',b.dataset.mode===t.mode));
+    if(document.activeElement.id!=='host'&&t.wifi_host)document.getElementById('host').value=t.wifi_host;
+    if(document.activeElement.id!=='http_port')document.getElementById('http_port').value=t.wifi_http_port||8080;
+  }catch(e){document.getElementById('msg').textContent='刷新失败: '+e}
+}
+async function setMode(m){
+  document.getElementById('msg').textContent='正在切换为 '+modeLabels[m]+'...';
+  const r=await fetch('/transport',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:m})});
+  const j=await r.json();
+  document.getElementById('msg').textContent=j.ok?('已切换为 '+modeLabels[j.mode]):('切换失败: '+j.err);
+  refresh();
+}
+async function saveEndpoint(){
+  const host=document.getElementById('host').value.trim();
+  const http_port=parseInt(document.getElementById('http_port').value||'8080',10);
+  const r=await fetch('/transport',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host,http_port})});
+  const j=await r.json();
+  document.getElementById('msg').textContent=j.ok?'已保存 Wi-Fi 地址':'保存失败: '+j.err;
+  refresh();
+}
+refresh();
+setInterval(refresh,3000);
+</script>
+</body>
+</html>"""
+
     class BridgeHandler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: dict[str, Any]) -> None:
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1759,7 +2519,18 @@ def cmd_serve(args: argparse.Namespace) -> None:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_html(self, code: int, html_text: str) -> None:
+            raw = html_text.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self) -> None:
+            if self.path in ("/", "/ui"):
+                self._send_html(200, TRANSPORT_UI_HTML)
+                return
             if self.path == "/health":
                 with state_lock:
                     body = {
@@ -1779,6 +2550,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                         },
                         "watchers": watcher_info,
                         "quota": quota_state,
+                        "transport": get_transport_status(),
                         "pc_brightness": {
                             "enabled": pc_brightness_cfg["enabled"],
                             "light_lvl": pc_brightness_state["light_lvl"],
@@ -1787,6 +2559,9 @@ def cmd_serve(args: argparse.Namespace) -> None:
                         },
                     }
                 self._send(200, body)
+                return
+            if self.path == "/transport":
+                self._send(200, {"ok": True, **get_transport_status()})
                 return
             if self.path == "/state":
                 try:
@@ -1923,6 +2698,35 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     self._send(400, {"ok": False, "err": str(exc)})
                 return
 
+            if self.path == "/transport":
+                try:
+                    global _LAST_DEV_CONN_MODE
+                    mode = data.get("mode")
+                    host = data.get("host")
+                    port = int(data["port"]) if data.get("port") is not None else None
+                    http_port = int(data["http_port"]) if data.get("http_port") is not None else None
+                    st = set_transport_mode(
+                        mode=str(mode) if mode is not None else None,
+                        host=str(host) if host is not None else None,
+                        port=port,
+                        http_port=http_port,
+                    )
+                    if mode is not None:
+                        _LAST_DEV_CONN_MODE = st["mode"]
+                        target_mode = st["mode"]
+
+                        def _sync_dev_mode() -> None:
+                            try:
+                                send_rpc_locked(METHOD_CONTROL, {"action": f"conn_{target_mode}"})
+                            except Exception:
+                                pass
+
+                        threading.Thread(target=_sync_dev_mode, daemon=True).start()
+                    self._send(200, {"ok": True, **st})
+                except Exception as exc:
+                    self._send(400, {"ok": False, "err": str(exc)})
+                return
+
             if self.path == "/wifi":
                 try:
                     ssid = str(data.get("ssid") or "").strip()
@@ -2013,13 +2817,11 @@ def cmd_serve(args: argparse.Namespace) -> None:
             return
 
     worker = threading.Thread(target=rpc_worker, daemon=True)
-    stats_worker = threading.Thread(target=stats_loop, daemon=True)
     watch_worker = threading.Thread(target=transcript_watcher, daemon=True)
     quota_worker = threading.Thread(target=quota_loop, daemon=True)
     daytalk_worker = threading.Thread(target=daytalk_loop, daemon=True)
     pc_bright_worker = threading.Thread(target=pc_brightness_loop, daemon=True)
     worker.start()
-    stats_worker.start()
     watch_worker.start()
     quota_worker.start()
     daytalk_worker.start()
@@ -2035,6 +2837,40 @@ def cmd_serve(args: argparse.Namespace) -> None:
         wake_ev.set()
         brightness_ctrl.restore_gamma()
         server.server_close()
+
+
+def cmd_transport(args: argparse.Namespace) -> None:
+    host_arg: str | None = None
+    port_arg: int | None = None
+    if args.tcp:
+        ep = str(args.tcp).strip()
+        if ep.startswith("tcp:"):
+            ep = ep[4:]
+        if ":" in ep:
+            h, p = ep.rsplit(":", 1)
+            host_arg, port_arg = h.strip(), int(p)
+        else:
+            host_arg = ep
+    payload: dict[str, Any] = {}
+    if args.mode:
+        payload["mode"] = args.mode
+    if host_arg is not None:
+        payload["host"] = host_arg
+    if port_arg is not None:
+        payload["port"] = port_arg
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{args.port}/transport",
+            data=json.dumps(payload).encode("utf-8") if payload else None,
+            headers={"Content-Type": "application/json"} if payload else {},
+            method="POST" if payload else "GET",
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            print(resp.read().decode("utf-8"))
+            return
+    except Exception:
+        st = set_transport_mode(mode=args.mode, host=host_arg, port=port_arg)
+        print(json.dumps({"ok": True, **st, "persisted_only": True}, ensure_ascii=False))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2087,10 +2923,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv = sub.add_parser("serve", help="Run local HTTP hook server + stats sync")
     p_srv.add_argument("--port", type=int, default=18484)
     p_srv.add_argument("--stats-interval", type=float, default=5.0)
+    p_srv.add_argument("--transport", choices=VALID_TRANSPORT_MODES, default=None, help="Connection mode: auto, usb, or wifi")
+    p_srv.add_argument("--tcp", default=None, help="Wi-Fi TCP endpoint host[:port] (default port 19772)")
     p_srv.add_argument("--daytalk-dir", default=str(DEFAULT_DAYTALK_DIR))
     p_srv.add_argument("--whisper-model", default=str(DEFAULT_WHISPER_MODEL))
     p_srv.add_argument("--speaker-model", default=str(DEFAULT_SPEAKER_MODEL))
     p_srv.set_defaults(func=cmd_serve)
+
+    p_tr = sub.add_parser("transport", help="Get or switch connection mode (auto/usb/wifi)")
+    p_tr.add_argument("--port", type=int, default=18484)
+    p_tr.add_argument("--mode", choices=VALID_TRANSPORT_MODES, default=None)
+    p_tr.add_argument("--tcp", default=None, help="Wi-Fi TCP host[:port]")
+    p_tr.set_defaults(func=cmd_transport)
 
     return parser
 

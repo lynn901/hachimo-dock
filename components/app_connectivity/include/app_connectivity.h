@@ -37,6 +37,7 @@ typedef struct {
     bool wifi_connected;
     bool wifi_scanning;
     char wifi_ssid[33];
+    char wifi_ip[16];
     char wifi_status[48];
     uint8_t wifi_count;
     app_conn_wifi_item_t wifi_items[APP_CONN_MAX_ITEMS];
@@ -56,6 +57,7 @@ void app_connectivity_stop(app_connectivity_handle_t *handle);
 void app_connectivity_get_status(app_connectivity_handle_t handle, app_conn_status_t *out);
 
 void app_connectivity_set_wifi_enabled(app_connectivity_handle_t handle, bool enabled);
+void app_connectivity_set_sleep_mode(app_connectivity_handle_t handle, bool sleeping);
 void app_connectivity_wifi_scan(app_connectivity_handle_t handle);
 void app_connectivity_wifi_connect_item(app_connectivity_handle_t handle, uint8_t idx);
 void app_connectivity_wifi_connect_cred(app_connectivity_handle_t handle,

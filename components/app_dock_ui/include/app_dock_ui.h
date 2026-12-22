@@ -25,11 +25,8 @@ typedef struct app_dock_ui *app_dock_ui_handle_t;
 
 typedef enum {
     DOCK_PAGE_PET = 0,
-    DOCK_PAGE_FOCUS = 1,
-    DOCK_PAGE_MUYU = 2,
-    DOCK_PAGE_PC = 3,
-    DOCK_PAGE_ASK = 4,
-    DOCK_PAGE_COUNT = 5,
+    DOCK_PAGE_ASK = 1,
+    DOCK_PAGE_COUNT = 2,
 } dock_page_t;
 
 typedef enum {
@@ -71,6 +68,12 @@ typedef enum {
 } dock_cc_sub_t;
 
 typedef enum {
+    DOCK_CONN_AUTO = 0,
+    DOCK_CONN_USB = 1,
+    DOCK_CONN_WIFI = 2,
+} dock_conn_mode_t;
+
+typedef enum {
     DOCK_CC_ACT_NONE = 0,
     DOCK_CC_ACT_BRIGHTNESS,
     DOCK_CC_ACT_BRIGHTNESS_COMMIT,
@@ -89,6 +92,7 @@ typedef enum {
     DOCK_CC_ACT_HAPTIC_TOGGLE,
     DOCK_CC_ACT_AUTO_BRIGHT_TOGGLE,
     DOCK_CC_ACT_MIC_TOGGLE,
+    DOCK_CC_ACT_CONN_MODE,
 } dock_cc_action_type_t;
 
 typedef struct {
@@ -113,17 +117,6 @@ typedef struct {
 } dock_agent_slot_t;
 
 typedef struct {
-    uint8_t cpu_pct;
-    uint8_t mem_pct;
-    uint8_t bat_pct;
-    bool charging;
-    bool online;
-    char clock_str[8];
-    char host[DOCK_HOST_MAX];
-    uint32_t updated_ms;
-} dock_pc_stats_t;
-
-typedef struct {
     bool pending;
     char id[DOCK_APPROVAL_ID_MAX];
     char agent[DOCK_AGENT_NAME_MAX];
@@ -139,13 +132,6 @@ typedef struct {
     dock_page_t page;
     uint8_t active_slot;
     dock_agent_state_t active_state;
-    uint32_t merit;
-    bool muyu_auto;
-    bool pomo_running;
-    bool pomo_break;
-    uint16_t pomo_remain_sec;
-    uint16_t pomo_completed;
-    bool pc_online;
     bool demo_mode;
     bool approval_pending;
     char approval_id[DOCK_APPROVAL_ID_MAX];
@@ -171,6 +157,7 @@ typedef struct {
     bool auto_brightness;
     bool mic_enabled;
     bool mic_speaking;
+    dock_conn_mode_t conn_mode;
     bool agy_quota_valid;
     uint8_t agy_5h_pct;
     uint8_t agy_wk_pct;
@@ -215,11 +202,6 @@ void app_dock_ui_set_quota(app_dock_ui_handle_t handle,
                            bool wb_valid, const char *wb_title,
                            const char *wb_val, const char *wb_sub);
 
-/** Update PC telemetry snapshot from the host bridge. */
-void app_dock_ui_set_pc_stats(app_dock_ui_handle_t handle, uint8_t cpu_pct,
-                              uint8_t mem_pct, uint8_t bat_pct, bool charging,
-                              const char *clock_str, const char *host, uint32_t now_ms);
-
 /** Present an interactive tool approval modal (ignored if duplicate/empty). */
 void app_dock_ui_request_approval(app_dock_ui_handle_t handle, const char *id,
                                   const char *agent, const char *tool,
@@ -228,10 +210,8 @@ void app_dock_ui_request_approval(app_dock_ui_handle_t handle, const char *id,
 /** Resolve a pending approval modal cleanly via button or RPC control. */
 void app_dock_ui_decide_approval(app_dock_ui_handle_t handle, bool allow, uint32_t now_ms);
 
-/** Trigger user actions (pet, wooden fish tap, pomodoro toggle, answer draw). */
+/** Trigger user actions (pet, answer draw). */
 void app_dock_ui_pet(app_dock_ui_handle_t handle, uint32_t now_ms);
-void app_dock_ui_tap_muyu(app_dock_ui_handle_t handle, uint32_t now_ms);
-void app_dock_ui_toggle_pomo(app_dock_ui_handle_t handle, uint32_t now_ms);
 void app_dock_ui_draw_answer(app_dock_ui_handle_t handle, uint32_t now_ms);
 void app_dock_ui_set_demo(app_dock_ui_handle_t handle, bool enabled, uint32_t now_ms);
 
@@ -268,6 +248,8 @@ void app_dock_ui_set_haptic_enabled(app_dock_ui_handle_t handle, bool enabled);
 void app_dock_ui_set_rotation_lock(app_dock_ui_handle_t handle, bool locked, uint16_t angle_deg);
 void app_dock_ui_set_mic_state(app_dock_ui_handle_t handle, bool ready, bool enabled,
                                bool speaking, uint8_t pending);
+void app_dock_ui_set_conn_mode(app_dock_ui_handle_t handle, dock_conn_mode_t mode,
+                               bool wifi_connected, const char *wifi_ip);
 void app_dock_ui_set_wifi_state(app_dock_ui_handle_t handle, bool enabled, bool connected,
                                 bool scanning, const char *ssid, const char *status,
                                 const dock_cc_list_item_t *items, uint8_t count);
@@ -285,6 +267,7 @@ dock_agent_state_t app_dock_state_from_str(const char *str);
 const char *app_dock_state_to_str(dock_agent_state_t state);
 const char *app_dock_decision_to_str(dock_decision_t decision);
 const char *app_dock_presence_to_str(dock_presence_phase_t phase);
+const char *app_dock_conn_mode_to_str(dock_conn_mode_t mode);
 
 #ifdef __cplusplus
 }

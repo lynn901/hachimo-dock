@@ -29,7 +29,7 @@
 
 static const char *TAG = "hachimo_dock";
 
-#define BRAIN_PERIOD_MS 20u
+#define BRAIN_PERIOD_MS 40u
 #define BRAIN_STACK_BYTES 8192u
 #define BRAIN_PRIORITY 4
 #define CMD_QUEUE_DEPTH 24
@@ -89,6 +89,8 @@ static struct {
     bool haptic_enabled;
     bool auto_brightness;
     bool mic_enabled;
+    dock_conn_mode_t conn_mode;
+    bool http_rpc_started;
     uint32_t last_bright_apply_ms;
     uint32_t last_auto_bright_ms;
     uint32_t last_touch_ms;
@@ -214,13 +216,17 @@ static void wake_display_if_needed(uint32_t t_ms)
 {
     if (app_display_is_sleeping()) {
         app_tof_set_sleep_mode(application.tof, false);
-        app_vision_set_sleep_mode(application.vision,
-                                  app_tof_ready(application.tof) ||
-                                  app_hardware_has_interact(application.hardware));
+        const bool cam_unused =
+            app_tof_ready(application.tof) || app_hardware_has_interact(application.hardware);
+        app_vision_set_sleep_mode(application.vision, cam_unused);
+        app_vision_set_suspended(application.vision, cam_unused);
         (void)app_display_wake();
         if (!app_display_is_sleeping()) {
             app_dock_ui_set_sleeping(application.controller, false);
         }
+        app_hardware_set_sleep_mode(application.hardware, false);
+        app_connectivity_set_sleep_mode(application.conn, false);
+        app_audio_rec_set_enabled(application.audio_rec, application.mic_enabled);
     }
     application.last_presence_ms = t_ms;
 }
@@ -274,6 +280,10 @@ static void enter_sleeping(uint32_t t_ms)
     }
     app_tof_set_sleep_mode(application.tof, true);
     app_vision_set_sleep_mode(application.vision, true);
+    app_vision_set_suspended(application.vision, application.presence_source != PRESENCE_SRC_CAMERA);
+    app_hardware_set_sleep_mode(application.hardware, true);
+    app_connectivity_set_sleep_mode(application.conn, true);
+    app_audio_rec_set_enabled(application.audio_rec, false);
     application.presence_phase = DOCK_PRESENCE_SLEEPING;
     application.phase_started_ms = t_ms;
 }
@@ -295,11 +305,6 @@ static void handle_rpc_cmd(const app_rpc_cmd_t *cmd, uint32_t t_ms)
     case APP_RPC_CMD_SET_AGENT:
         app_dock_ui_set_agent(application.controller, cmd->u.agent.slot, cmd->u.agent.name,
                               cmd->u.agent.state, cmd->u.agent.bubble, cmd->u.agent.active, t_ms);
-        break;
-    case APP_RPC_CMD_SET_PC_STATS:
-        app_dock_ui_set_pc_stats(application.controller, cmd->u.pc.cpu_pct, cmd->u.pc.mem_pct,
-                                 cmd->u.pc.bat_pct, cmd->u.pc.charging, cmd->u.pc.clock_str,
-                                 cmd->u.pc.host, t_ms);
         break;
     case APP_RPC_CMD_SET_QUOTA:
         app_dock_ui_set_quota(application.controller,
@@ -369,12 +374,8 @@ static void handle_rpc_cmd(const app_rpc_cmd_t *cmd, uint32_t t_ms)
         }
         if (strcmp(cmd->u.control.action, "pet") == 0) {
             app_dock_ui_pet(application.controller, t_ms);
-        } else if (strcmp(cmd->u.control.action, "muyu") == 0) {
-            app_dock_ui_tap_muyu(application.controller, t_ms);
         } else if (strcmp(cmd->u.control.action, "ask") == 0) {
             app_dock_ui_draw_answer(application.controller, t_ms);
-        } else if (strcmp(cmd->u.control.action, "pomo_toggle") == 0) {
-            app_dock_ui_toggle_pomo(application.controller, t_ms);
         } else if (strcmp(cmd->u.control.action, "next_page") == 0) {
             app_dock_ui_next_page(application.controller);
         } else if (strcmp(cmd->u.control.action, "prev_page") == 0) {
@@ -473,6 +474,37 @@ static void handle_rpc_cmd(const app_rpc_cmd_t *cmd, uint32_t t_ms)
             application.mic_enabled = !application.mic_enabled;
             save_nvs_u8("mic_en", application.mic_enabled ? 1u : 0u);
             app_audio_rec_set_enabled(application.audio_rec, application.mic_enabled);
+        } else if (strcmp(cmd->u.control.action, "conn_auto") == 0) {
+            application.conn_mode = DOCK_CONN_AUTO;
+            save_nvs_u8("conn_mode", (uint8_t)DOCK_CONN_AUTO);
+            app_conn_status_t cst = {};
+            app_connectivity_get_status(application.conn, &cst);
+            app_dock_ui_set_conn_mode(application.controller, application.conn_mode,
+                                      cst.wifi_connected, cst.wifi_ip);
+        } else if (strcmp(cmd->u.control.action, "conn_usb") == 0) {
+            application.conn_mode = DOCK_CONN_USB;
+            save_nvs_u8("conn_mode", (uint8_t)DOCK_CONN_USB);
+            if (application.wifi_enabled) {
+                application.wifi_enabled = false;
+                save_nvs_u8("wifi_en", 0u);
+                app_connectivity_set_wifi_enabled(application.conn, false);
+            }
+            app_conn_status_t cst = {};
+            app_connectivity_get_status(application.conn, &cst);
+            app_dock_ui_set_conn_mode(application.controller, application.conn_mode,
+                                      cst.wifi_connected, cst.wifi_ip);
+        } else if (strcmp(cmd->u.control.action, "conn_wifi") == 0) {
+            application.conn_mode = DOCK_CONN_WIFI;
+            save_nvs_u8("conn_mode", (uint8_t)DOCK_CONN_WIFI);
+            if (!application.wifi_enabled) {
+                application.wifi_enabled = true;
+                save_nvs_u8("wifi_en", 1u);
+                app_connectivity_set_wifi_enabled(application.conn, true);
+            }
+            app_conn_status_t cst = {};
+            app_connectivity_get_status(application.conn, &cst);
+            app_dock_ui_set_conn_mode(application.controller, application.conn_mode,
+                                      cst.wifi_connected, cst.wifi_ip);
         } else if (strcmp(cmd->u.control.action, "sim_low_bat") == 0) {
             application.low_bat_sim_mode = true;
             application.low_bat_active = true;
@@ -511,16 +543,9 @@ static void trigger_page_primary(dock_page_t page, uint32_t t_ms)
     case DOCK_PAGE_PET:
         app_dock_ui_pet(application.controller, t_ms);
         break;
-    case DOCK_PAGE_FOCUS:
-        app_dock_ui_toggle_pomo(application.controller, t_ms);
-        break;
-    case DOCK_PAGE_MUYU:
-        app_dock_ui_tap_muyu(application.controller, t_ms);
-        break;
     case DOCK_PAGE_ASK:
         app_dock_ui_draw_answer(application.controller, t_ms);
         break;
-    case DOCK_PAGE_PC:
     default:
         app_hardware_haptic(application.hardware, 25, t_ms);
         break;
@@ -614,7 +639,9 @@ static void step_presence(uint32_t t_ms, bool approval_pending)
     }
 
     if (!app_display_is_sleeping()) {
-        app_vision_set_sleep_mode(application.vision, tof_ready || interact_ready);
+        const bool cam_unused = tof_ready || interact_ready;
+        app_vision_set_sleep_mode(application.vision, cam_unused);
+        app_vision_set_suspended(application.vision, cam_unused);
     }
 
     application.tof_ready = tof_ready;
@@ -909,6 +936,24 @@ static void handle_cc_actions(uint32_t t_ms)
             save_nvs_u8("mic_en", application.mic_enabled ? 1u : 0u);
             app_audio_rec_set_enabled(application.audio_rec, application.mic_enabled);
             break;
+        case DOCK_CC_ACT_CONN_MODE: {
+            dock_conn_mode_t next_mode = (dock_conn_mode_t)act.arg;
+            if (next_mode > DOCK_CONN_WIFI) {
+                next_mode = DOCK_CONN_AUTO;
+            }
+            application.conn_mode = next_mode;
+            save_nvs_u8("conn_mode", (uint8_t)next_mode);
+            if (next_mode == DOCK_CONN_WIFI && !application.wifi_enabled) {
+                application.wifi_enabled = true;
+                save_nvs_u8("wifi_en", 1u);
+                app_connectivity_set_wifi_enabled(application.conn, true);
+            } else if (next_mode == DOCK_CONN_USB && application.wifi_enabled) {
+                application.wifi_enabled = false;
+                save_nvs_u8("wifi_en", 0u);
+                app_connectivity_set_wifi_enabled(application.conn, false);
+            }
+            break;
+        }
         default:
             break;
         }
@@ -949,14 +994,14 @@ static void step_auto_brightness(uint32_t t_ms)
     float clamped = application.smooth_light_lvl;
     if (clamped < 0.0f) {
         clamped = 0.0f;
-    } else if (clamped > 75.0f) {
-        clamped = 75.0f;
+    } else if (clamped > 85.0f) {
+        clamped = 85.0f;
     }
-    int computed = (int)(15.0f + (clamped * 85.0f) / 75.0f);
-    if (computed < 15) {
-        computed = 15;
-    } else if (computed > 100) {
-        computed = 100;
+    int computed = (int)(12.0f + (clamped * 73.0f) / 85.0f);
+    if (computed < 12) {
+        computed = 12;
+    } else if (computed > 85) {
+        computed = 85;
     }
 
     const int cur = (int)application.bright_pct;
@@ -1088,6 +1133,17 @@ static void brain_task(void *arg)
             app_audio_rec_get_status(application.audio_rec, &mic_st);
             app_dock_ui_set_mic_state(application.controller, mic_st.ready,
                                       mic_st.enabled, mic_st.speaking, mic_st.pending_count);
+            const bool wifi_up = conn_st.wifi_connected && conn_st.wifi_ip[0] != '\0';
+            if (wifi_up && !application.http_rpc_started) {
+                if (app_rpc_http_start(application.rpc) == ESP_OK) {
+                    application.http_rpc_started = true;
+                }
+            } else if (!wifi_up && application.http_rpc_started) {
+                app_rpc_http_stop(application.rpc);
+                application.http_rpc_started = false;
+            }
+            app_dock_ui_set_conn_mode(application.controller, application.conn_mode,
+                                      conn_st.wifi_connected, conn_st.wifi_ip);
             const app_rpc_hw_status_t hw_status = {
                 .interact_present = app_hardware_has_interact(application.hardware),
                 .pir_motion = app_hardware_get_pir_motion(application.hardware),
@@ -1116,6 +1172,7 @@ static void brain_task(void *arg)
                 .auto_sleep = application.auto_sleep,
                 .presence_phase = application.presence_phase,
                 .wifi_connected = conn_st.wifi_connected,
+                .wifi_ip = conn_st.wifi_ip,
                 .bt_connected = conn_st.bt_connected,
                 .light_ready = light_ready,
                 .light_level = light_lvl,
@@ -1128,7 +1185,8 @@ static void brain_task(void *arg)
             app_rpc_publish_snapshot(application.rpc, &snap, &hw_status);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(BRAIN_PERIOD_MS));
+        const uint32_t period_ms = app_display_is_sleeping() ? 250u : BRAIN_PERIOD_MS;
+        vTaskDelay(pdMS_TO_TICKS(period_ms));
     }
 }
 
@@ -1195,6 +1253,13 @@ void app_main(void)
     application.haptic_enabled = (load_nvs_u8("haptic_en", 1u) != 0);
     application.auto_brightness = (load_nvs_u8("auto_bright", 1u) != 0);
     application.mic_enabled = (load_nvs_u8("mic_en", 1u) != 0);
+    const uint8_t saved_conn_mode = load_nvs_u8("conn_mode", 0u);
+    application.conn_mode = (saved_conn_mode <= (uint8_t)DOCK_CONN_WIFI)
+                                ? (dock_conn_mode_t)saved_conn_mode
+                                : DOCK_CONN_AUTO;
+    if (application.conn_mode == DOCK_CONN_WIFI && !application.wifi_enabled) {
+        application.wifi_enabled = true;
+    }
 
     app_dock_ui_set_led_enabled(application.controller, application.led_enabled);
     app_dock_ui_set_brightness(application.controller, application.bright_pct);
@@ -1203,6 +1268,7 @@ void app_main(void)
     app_dock_ui_set_haptic_enabled(application.controller, application.haptic_enabled);
     app_dock_ui_set_rotation_lock(application.controller, rot_locked, app_display_get_rotation());
     app_dock_ui_set_mic_state(application.controller, false, application.mic_enabled, false, 0);
+    app_dock_ui_set_conn_mode(application.controller, application.conn_mode, false, "");
     (void)app_display_set_brightness(application.ui, application.bright_pct);
 
     application.presence_phase = DOCK_PRESENCE_NORMAL;
@@ -1217,19 +1283,21 @@ void app_main(void)
     ESP_LOGI(TAG, "PSRAM after UI+audio: free %u largest %u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-    if (app_vision_start(&application.vision) != ESP_OK) {
-        ESP_LOGW(TAG, "vision pipeline unavailable; running without face detection");
-        application.vision = NULL;
-    }
     ESP_ERROR_CHECK(app_hardware_start(enqueue_hw_event, NULL, &application.hardware));
     app_hardware_set_haptic_enabled(application.hardware, application.haptic_enabled);
     (void)app_hardware_set_volume(application.hardware, application.vol_pct);
-    ESP_ERROR_CHECK(app_connectivity_start(application.wifi_enabled, application.bt_enabled,
-                                           &application.conn));
     if (app_tof_start(&application.tof) != ESP_OK) {
         ESP_LOGW(TAG, "ToF pipeline unavailable; using camera fallback");
         application.tof = NULL;
     }
+    const bool vision_start_suspended =
+        app_hardware_has_interact(application.hardware) || app_tof_ready(application.tof);
+    if (app_vision_start_ex(vision_start_suspended, &application.vision) != ESP_OK) {
+        ESP_LOGW(TAG, "vision pipeline unavailable; running without face detection");
+        application.vision = NULL;
+    }
+    ESP_ERROR_CHECK(app_connectivity_start(application.wifi_enabled, application.bt_enabled,
+                                           &application.conn));
     ESP_ERROR_CHECK(app_rpc_start(enqueue_rpc_cmd, NULL, &application.rpc));
     app_rpc_set_audio_callbacks(application.rpc, rpc_audio_pull, rpc_audio_ack, NULL);
 

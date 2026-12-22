@@ -30,6 +30,10 @@ typedef struct app_vision *app_vision_handle_t;
  * pipeline keeps retrying and reports camera_ready = false until it opens. */
 esp_err_t app_vision_start(app_vision_handle_t *out);
 
+/** Start capture and detection with an optional initial suspended state so the
+ * camera remains powered down when PIR/ToF owns presence detection. */
+esp_err_t app_vision_start_ex(bool start_suspended, app_vision_handle_t *out);
+
 /** Copy the latest result (thread safe). False until the first frame ran. */
 bool app_vision_peek(app_vision_handle_t handle, app_vision_result_t *out);
 
@@ -43,8 +47,11 @@ bool app_vision_wait_ready(app_vision_handle_t handle, uint32_t timeout_ms);
 /** Inform vision pipeline of current display rotation (0, 90, 180, or 270 deg). */
 void app_vision_set_rotation(app_vision_handle_t handle, uint16_t display_angle_deg);
 
-/** Switch inference cadence between awake (~5.5 Hz) and screen-sleep (~4 Hz) modes. */
+/** Switch inference cadence between awake (~2.8 Hz) and screen-sleep (~1 Hz) modes. */
 void app_vision_set_sleep_mode(app_vision_handle_t handle, bool sleeping);
+
+/** Suspend or resume the camera stream + inference (e.g. when PIR/ToF owns presence). */
+void app_vision_set_suspended(app_vision_handle_t handle, bool suspended);
 
 /** Stop the task and release camera, PPA and model buffers. */
 void app_vision_stop(app_vision_handle_t *handle);

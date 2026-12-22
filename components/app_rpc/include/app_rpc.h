@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #define APP_RPC_SERVICE_ID 0x4844u
+#define APP_RPC_HTTP_PORT 8080u
 
 typedef enum {
     APP_RPC_METHOD_SET_AGENT = 1,
@@ -24,7 +25,6 @@ typedef enum {
 
 typedef enum {
     APP_RPC_CMD_SET_AGENT = 1,
-    APP_RPC_CMD_SET_PC_STATS = 2,
     APP_RPC_CMD_APPROVAL_REQ = 3,
     APP_RPC_CMD_CONTROL = 4,
     APP_RPC_CMD_SET_QUOTA = 5,
@@ -41,14 +41,6 @@ typedef struct {
             char name[DOCK_AGENT_NAME_MAX];
             char bubble[DOCK_BUBBLE_MAX];
         } agent;
-        struct {
-            uint8_t cpu_pct;
-            uint8_t mem_pct;
-            uint8_t bat_pct;
-            bool charging;
-            char clock_str[8];
-            char host[DOCK_HOST_MAX];
-        } pc;
         struct {
             char id[DOCK_APPROVAL_ID_MAX];
             char agent[DOCK_AGENT_NAME_MAX];
@@ -111,6 +103,7 @@ typedef struct {
     bool auto_sleep;
     dock_presence_phase_t presence_phase;
     bool wifi_connected;
+    const char *wifi_ip;
     bool bt_connected;
     bool light_ready;
     uint8_t light_level;
@@ -137,6 +130,11 @@ void app_rpc_stop(app_rpc_handle_t *handle);
 /** Publish the latest UI/hardware snapshot served by POLL_STATE. */
 void app_rpc_publish_snapshot(app_rpc_handle_t handle, const app_dock_snapshot_t *snapshot,
                               const app_rpc_hw_status_t *hw_status);
+
+/** Start/stop lightweight Wi-Fi HTTP RPC server (port APP_RPC_HTTP_PORT). */
+esp_err_t app_rpc_http_start(app_rpc_handle_t handle);
+void app_rpc_http_stop(app_rpc_handle_t handle);
+bool app_rpc_http_running(app_rpc_handle_t handle);
 
 #ifdef __cplusplus
 }

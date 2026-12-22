@@ -57,8 +57,11 @@ esp_err_t app_hardware_start(app_hardware_event_cb_t event_cb, void *user_ctx,
 /** Stop hardware handles and release the InteractionBoard lease; safe on NULL. */
 void app_hardware_stop(app_hardware_handle_t *handle);
 
-/** Poll IMU orientation, InteractionBoard edges, and timed haptic shutoff at ~30 Hz. */
+/** Poll IMU orientation, InteractionBoard edges, and timed haptic shutoff. */
 void app_hardware_tick(app_hardware_handle_t handle, uint32_t now_ms);
+
+/** Enable or disable sleep-mode polling throttling (pauses IMU, slows I2C polls). */
+void app_hardware_set_sleep_mode(app_hardware_handle_t handle, bool sleeping);
 
 /** Trigger a non-blocking haptic pulse for @p duration_ms (clamped to 400 ms). */
 void app_hardware_haptic(app_hardware_handle_t handle, uint16_t duration_ms, uint32_t now_ms);
